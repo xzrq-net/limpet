@@ -8,10 +8,11 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::rand;
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig, TransportErrorCode};
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -123,8 +124,9 @@ pub async fn run(laptop: Option<String>) -> Result<()> {
     _ = fs::remove_dir_all(tabs_dir(&dir));
     let listener = UnixListener::bind(&socket).with_context(|| format!("listen on {}", socket.display()))?;
 
+    let random = rand::generate(&rand::SystemRandom::new()).ok().context("random number")?;
     let link = Arc::new(Link {
-        id: SystemTime::UNIX_EPOCH.elapsed()?.as_nanos() as u64,
+        id: u64::from_ne_bytes(random.expose()),
         laptop,
         key: tls::Key::new(&tls::generate()?)?,
         dir,
@@ -275,11 +277,11 @@ async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
             };
             wire::send(&mut to_gate, &list).await?;
             wire::recv::<Welcome>(&mut from_gate).await?.context("gate closed its first stream")?;
-            // Tabs may have come and gone during the round trip.
-            if tabs.has_changed()? {
-                continue;
-            }
             if !tabs.borrow().any_on(host) {
+                // Another may have come and gone during the round trip.
+                if tabs.has_changed()? {
+                    continue;
+                }
                 return Ok(());
             }
             if !online {
@@ -529,6 +531,7 @@ impl Tab {
     /// The stream ended by itself, so a new one on the same connection may do no better.
     fn disconnected(&mut self) {
         self.shell = None;
+        self.input.went_offline();
         self.waiting = true;
         self.retry = Instant::now() + RETRY;
     }
@@ -642,8 +645,10 @@ impl Tab {
                 let restore = std::mem::take(&mut shell.restore);
                 if !restore.is_empty() {
                     slot.send(LinkToTab::Redraw);
-                    for part in restore.chunks(CHUNK) {
-                        self.to_tab.send(LinkToTab::Output(part.into())).await?;
+                    let mut parts = restore.chunks(CHUNK).peekable();
+                    while let Some(part) = parts.next() {
+                        let frame = if parts.peek().is_some() { LinkToTab::Output } else { LinkToTab::Redrawn };
+                        self.to_tab.send(frame(part.into())).await?;
                     }
                 }
                 self.cover = None;

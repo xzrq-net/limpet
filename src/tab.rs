@@ -94,9 +94,13 @@ pub async fn run(host: &str) -> Result<i32> {
                 LinkToTab::Opened { .. } => bail!("second Opened"),
                 LinkToTab::Output(bytes) => window.output(&bytes).await?,
                 LinkToTab::Redraw => {
-                    window.cover = None;
                     window.bar = false;
                     window.held.clear();
+                }
+                LinkToTab::Redrawn(bytes) => {
+                    window.output(&bytes).await?;
+                    // Before reading any input, because from here on it is for the program.
+                    window.cover = None;
                 }
                 LinkToTab::Offline => {
                     window.bar = true;
@@ -211,9 +215,9 @@ impl Window<'_> {
             self.tty.write(ENTER_COVER).await?;
         }
         self.tty.write(LEAVE_ALTERNATE).await?;
+        tcflush(&self.tty.fd, QueueSelector::IFlush)?;
         let text = format!("\r\n\x1b[0;2m-- this shell on {} is gone; press any key to close --\x1b[0m", self.host);
         self.tty.write(text.as_bytes()).await?;
-        tcflush(&self.tty.fd, QueueSelector::IFlush)?;
         loop {
             let n = self.tty.read(buf).await?;
             if has_key(&buf[..n]) {

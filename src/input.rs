@@ -11,6 +11,8 @@ pub struct Input {
     bytes: VecDeque<u8>,
     /// Where the bytes typed while offline begin. None while online.
     offline: Option<u64>,
+    /// How many of the last bytes may be the start of a report, because reads can split one.
+    unfinished: usize,
 }
 
 impl Input {
@@ -19,13 +21,14 @@ impl Input {
     }
 
     pub fn typed(&mut self, bytes: &[u8]) {
-        let Some(offline) = self.offline else { return self.bytes.extend(bytes) };
-        // Reads can split a report. An unfinished one is among the last bytes.
-        let from = (offline - self.start) as usize;
-        let from = from.max(self.bytes.len().saturating_sub(LONGEST_REPORT));
-        let mut recent: Vec<u8> = self.bytes.drain(from..).collect();
+        if self.offline.is_none() {
+            return self.bytes.extend(bytes);
+        }
+        let mut recent: Vec<u8> = self.bytes.drain(self.bytes.len() - self.unfinished..).collect();
         recent.extend(bytes);
-        self.bytes.extend(without_reports(&recent));
+        let (kept, unfinished) = without_reports(&recent);
+        self.bytes.extend(kept);
+        self.unfinished = unfinished;
     }
 
     pub fn went_offline(&mut self) {
@@ -35,12 +38,14 @@ impl Input {
     /// A shell is there to take it all.
     pub fn went_online(&mut self) {
         self.offline = None;
+        self.unfinished = 0;
     }
 
     /// The outage took so long that the ticket expired. Much may have changed by the time that there is a shell again.
     pub fn drop_offline(&mut self) {
         if let Some(offline) = self.offline {
             self.bytes.truncate((offline - self.start) as usize);
+            self.unfinished = 0;
         }
     }
 
@@ -61,30 +66,36 @@ impl Input {
     }
 }
 
-const LONGEST_REPORT: usize = 32;
-
 /// Leaves out mouse and focus reports, which are about a moment that has passed. Keys, pastes and answers to queries stay.
-fn without_reports(mut input: &[u8]) -> Vec<u8> {
+/// Also says how many bytes at the end may be the start of a report.
+fn without_reports(mut input: &[u8]) -> (Vec<u8>, usize) {
     let mut kept = Vec::new();
     while let Some(&first) = input.first() {
+        // The length of a report, zero if this is none, or None if more bytes are needed to tell.
         let report = match input {
-            [0x1b, b'[', b'I' | b'O', ..] => 3,
+            [0x1b] | [0x1b, b'['] => None,
+            [0x1b, b'[', b'I' | b'O', ..] => Some(3),
             // Three bytes of coordinates follow.
-            [0x1b, b'[', b'M', _, _, _, ..] => 6,
+            [0x1b, b'[', b'M', rest @ ..] => (rest.len() >= 3).then_some(6),
             [0x1b, b'[', b'<' | b'0'..=b'9', rest @ ..] => {
-                match rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b';')) {
-                    Some(end) if matches!(rest[end], b'M' | b'm') => end + 4,
-                    _ => 0,
-                }
+                let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b';'));
+                end.map(|end| if matches!(rest[end], b'M' | b'm') { end + 4 } else { 0 })
             }
-            _ => 0,
+            _ => Some(0),
         };
-        if report == 0 {
-            kept.push(first);
+        match report {
+            None => {
+                kept.extend(input);
+                return (kept, input.len());
+            }
+            Some(0) => {
+                kept.push(first);
+                input = &input[1..];
+            }
+            Some(length) => input = &input[length..],
         }
-        input = &input[report.max(1)..];
     }
-    kept
+    (kept, 0)
 }
 
 #[cfg(test)]
@@ -116,6 +127,15 @@ mod tests {
             3 => any::<prop::sample::Index>().prop_map(Event::Take),
             2 => Just(Event::Acknowledge),
         ]
+    }
+
+    #[test]
+    fn a_dropped_report_does_not_join_what_surrounds_it() {
+        let mut input = Input::default();
+        input.went_offline();
+        input.typed(b"\x1b\x1b[O");
+        input.typed(b"[INFO]");
+        assert_eq!(input.unsent(0, 100, 100), b"\x1b[INFO]");
     }
 
     proptest! {

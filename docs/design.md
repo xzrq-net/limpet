@@ -46,9 +46,13 @@ indefinitely, and one that never returns leaves them until the server reboots.
 
 Laptops are told apart by host name, recorded in the ticket, so laptops sharing
 a server need different names. Tabs are numbered in the order they open, and the
-list says how far link had counted. Each run of link is numbered by its start
-time. gate spares anything newer, so a list that arrives late cannot end a shell
-started since, by this link or its successor. The list covers all hosts, so two
+list says how far link had counted. gate spares anything newer, so a list that
+arrives late cannot end a shell started since.
+
+A laptop has one ticket at a time. A restarted link has a new key, so its ticket
+replaces that of its predecessor, and gate checks the ticket before it starts or
+ends a shell. Whatever the old link still had on its way is refused. The list
+covers all hosts, so two
 ssh aliases for one server do not end each other's shells.
 
 A hangup does what closing a local terminal does: the pty closes and the shell
@@ -134,7 +138,8 @@ Two things are not kept:
 
 - What was typed while offline, if the ticket turns out to have expired or the
   host to run another version. By then much may have changed. What was typed
-  before the outage is still delivered.
+  before the outage is still delivered. This can cut a paste in two or lose the
+  answer to a query, if the outage began in just that moment.
 - Mouse and focus reports while offline. Answers to terminal queries are kept,
   because a program may be waiting for one.
 

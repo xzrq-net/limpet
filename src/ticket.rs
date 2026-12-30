@@ -47,10 +47,10 @@ impl Ticket {
         let tickets = dir.join(TICKETS);
         fs::create_dir_all(&tickets)?;
         let new = tickets.join(key);
+        // A laptop has one ticket, so that what an earlier link sent cannot take effect after its successor enrolls.
         for old in fs::read_dir(&tickets)? {
             let old = old?.path();
-            // Another tab may be renewing the same one through another name for this server.
-            if old != new && read::<Ticket>(&old).is_ok_and(|t| t.remaining().is_none()) {
+            if old != new && read::<Ticket>(&old).is_ok_and(|t| t.laptop == laptop) {
                 // Another enrollment may have been faster.
                 _ = fs::remove_file(old);
             }

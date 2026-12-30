@@ -74,6 +74,23 @@ fn private_key(path: &Path) -> Result<Vec<u8>> {
     Ok(key)
 }
 
+/// The laptop at the other end of a connection.
+#[derive(Clone)]
+struct Laptop {
+    dir: PathBuf,
+    key: String,
+    /// Where the sockets of its shells are.
+    shells: PathBuf,
+}
+
+impl Laptop {
+    /// Check this right before starting or ending shells. What an earlier link sent can arrive when a new one has taken
+    /// over, which it did by getting a ticket that replaced the old one.
+    fn has_ticket(&self) -> bool {
+        Ticket::live(&self.dir, &self.key).is_some()
+    }
+}
+
 /// Serves one connection until it ends or its ticket runs out.
 async fn serve(dir: &Path, connection: Connection) -> Result<()> {
     let key = tls::peer(&connection).context("no key")?;
@@ -83,7 +100,9 @@ async fn serve(dir: &Path, connection: Connection) -> Result<()> {
         fs::create_dir_all(&shells)?;
         tokio::select! {
             () = expiry(dir, &key) => {}
-            result = streams(&shells, &connection) => return result.with_context(|| laptop),
+            result = streams(Laptop { dir: dir.into(), key: key.clone(), shells }, &connection) => {
+                result.with_context(|| laptop)?;
+            }
         }
     }
     connection.close(EXPIRED.into(), b"no live ticket");
@@ -97,13 +116,17 @@ async fn expiry(dir: &Path, key: &str) {
     }
 }
 
-async fn streams(shells: &Path, connection: &Connection) -> Result<()> {
+/// Returns when there is no ticket any more.
+async fn streams(laptop: Laptop, connection: &Connection) -> Result<()> {
     let (mut to_link, mut from_link) = connection.accept_bi().await?;
     let latest = Arc::new(Mutex::new(None));
     let tabs = async {
         while let Some(tabs) = wire::recv::<Tabs>(&mut from_link).await? {
+            if !laptop.has_ticket() {
+                return Ok(());
+            }
             *latest.lock().unwrap() = Some(tabs.clone());
-            hang_up_closed(shells, &tabs).await?;
+            hang_up_closed(&laptop.shells, &tabs).await?;
             wire::send(&mut to_link, &Welcome).await?;
         }
         bail!("link closed its first stream")
@@ -111,10 +134,10 @@ async fn streams(shells: &Path, connection: &Connection) -> Result<()> {
     let attaches = async {
         loop {
             let (to_link, from_link) = connection.accept_bi().await?;
-            let (shells, latest, ssh) = (shells.to_owned(), latest.clone(), ssh_env(connection));
+            let (laptop, latest, ssh) = (laptop.clone(), latest.clone(), ssh_env(connection));
             tokio::spawn(async move {
-                if let Err(e) = attach(&shells, &latest, ssh, to_link, from_link).await {
-                    eprintln!("{}: {e:#}", shells.display());
+                if let Err(e) = attach(&laptop, &latest, ssh, to_link, from_link).await {
+                    eprintln!("{}: {e:#}", laptop.shells.display());
                 }
             });
         }
@@ -126,8 +149,9 @@ async fn streams(shells: &Path, connection: &Connection) -> Result<()> {
 }
 
 async fn hang_up_closed(shells: &Path, tabs: &Tabs) -> Result<()> {
-    for entry in fs::read_dir(shells)? {
-        let entry = entry?;
+    // All at once, because shells started while this waits are not for this list to judge.
+    let entries: Vec<_> = fs::read_dir(shells)?.collect::<Result<_, _>>()?;
+    for entry in entries {
         // The other files here are the links to working directories.
         let Some(id) = entry.file_name().to_str().and_then(|name| name.parse::<Id>().ok()) else { continue };
         if tabs.exclude(&id)
@@ -150,7 +174,7 @@ fn ssh_env(connection: &Connection) -> [(&'static str, String); 2] {
 
 /// Joins a stream to the shell it names, starting that if need be, until either side ends.
 async fn attach(
-    shells: &Path,
+    laptop: &Laptop,
     latest: &Mutex<Option<Tabs>>,
     ssh: [(&'static str, String); 2],
     mut to_link: SendStream,
@@ -158,10 +182,10 @@ async fn attach(
 ) -> Result<()> {
     let Some(ToShell::Attach(attach)) = wire::recv(&mut from_link).await? else { bail!("expected Attach") };
     // A tab closed right after opening may be off the list before its stream gets here.
-    if latest.lock().unwrap().as_ref().is_none_or(|tabs| tabs.exclude(&attach.id)) {
+    if !laptop.has_ticket() || latest.lock().unwrap().as_ref().is_none_or(|tabs| tabs.exclude(&attach.id)) {
         return Ok(());
     }
-    let path = shells.join(attach.id.to_string());
+    let path = laptop.shells.join(attach.id.to_string());
     let Some(mut shell) = find_or_start(&path, &attach, ssh)? else {
         return Ok(wire::send(&mut to_link, &FromShell::Exit(Exit::Lost)).await?);
     };

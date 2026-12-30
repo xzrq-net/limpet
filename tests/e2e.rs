@@ -816,17 +816,20 @@ fn shells_live_exactly_as_long_as_their_tabs() {
         let mut world = World::new();
         let (first, _second) = (world.open("box"), world.open("box"));
         for mut old in [first, world.open("box")] {
-            // The list without this tab is on its way when link goes and its successor opens a tab.
+            // On its way when link goes and its successor opens a tab: the list without this one, or word of a new one.
             world.relay.lag.store([100, 300, 600][below(3)], Relaxed);
+            let late = (below(2) == 0).then(|| world.launch("box", &world.path("home")));
             old.close();
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis([5, 30][below(2)]));
             world.stop_link();
+            drop(late);
             world.relay.lag.store(0, Relaxed);
             world.start_link();
             let mut window = world.open("box");
             let shell = window.pid();
             thread::sleep(Duration::from_millis(700));
             assert!(shell.alive(), "seed {seed}: a list from an earlier link ended this shell");
+            assert_eq!(world.shells().len(), 1, "seed {seed}: an earlier link started a shell");
         }
 
         let mut windows = Vec::new();

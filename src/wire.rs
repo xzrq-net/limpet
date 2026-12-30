@@ -44,7 +44,7 @@ const QUEUE: usize = 4;
 /// Names a tab and its shell. Chosen by link.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id {
-    /// When link started, in nanoseconds, so that a later run has a larger number.
+    /// Random, one per run of link.
     pub link: u64,
     /// Counts the tabs of that run, across all hosts, and is never reused.
     pub tab: u64,
@@ -112,8 +112,10 @@ pub enum LinkToTab {
     Cover(Cover),
     /// Show the offline bar until the next `Redraw` or `Cover`.
     Offline,
-    /// The output that follows starts by redrawing the window. Forget any cover, bar and partial character.
+    /// The output that follows redraws the window, up to `Redrawn`. Forget the bar and any partial character.
     Redraw,
+    /// The last part of that output. With it the cover is gone, and the keyboard is as the program wants it.
+    Redrawn(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Run `ssh HOST limpet enroll` with these arguments and answer with `Enrolled`.
     Enroll {
         laptop: String,
@@ -174,10 +176,9 @@ pub struct Tabs {
 }
 
 impl Tabs {
-    /// Whether a tab is known to be gone. The list may be delayed, so it says nothing about newer tabs: those of a later
-    /// run of link, or numbered `next` or more.
+    /// Whether a tab is known to be gone. One numbered `next` or later is newer than the list, which may be delayed.
     pub fn exclude(&self, id: &Id) -> bool {
-        id.link < self.link || (id.link == self.link && id.tab < self.next && !self.open.contains(&id.tab))
+        id.link != self.link || (id.tab < self.next && !self.open.contains(&id.tab))
     }
 }
 
