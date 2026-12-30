@@ -47,12 +47,15 @@ indefinitely, and one that never returns leaves them until the server reboots.
 Laptops are told apart by host name, recorded in the ticket, so laptops sharing
 a server need different names. Tabs are numbered in the order they open, and the
 list says how far link had counted. gate spares anything newer, so a list that
-arrives late cannot end a shell started since. The list covers all hosts, so two
-ssh aliases for one server do not end each other's shells.
+arrives late cannot end a shell started since. The list covers every host that may be the
+same server, so two ssh aliases do not end each other's shells. Tabs on servers
+known to be others are left out.
 
-A laptop has one ticket at a time. A restarted link has a new key, so its ticket
-replaces that of its predecessor, and gate checks the ticket before it starts or
-ends a shell. Whatever the old link still had on its way is refused.
+A laptop has one ticket at a time, in a file by its name. A restarted link has a
+new key, so its ticket replaces that of its predecessor, and gate checks the
+ticket before it starts or ends a shell. Whatever the old link still had on its
+way is refused. When the new link connects, gate closes the connections of the
+old one.
 
 A hangup does what closing a local terminal does: the pty closes and the shell
 gets SIGHUP. Processes that deliberately detach from that survive.
@@ -91,6 +94,25 @@ normally. It bypasses connection sharing, so a ticket always reflects a fresh
 authentication. Only one tab per host enrolls at a time; the rest wait and
 resume with it, or are offered the prompt if that tab closes. The UDP address is
 the `hostname` that `ssh -G HOST` reports.
+
+## Trust
+
+gate may face the internet. Until a peer has shown a ticket, gate reads none of
+its messages, logs nothing about it and gives it one stream and five seconds.
+When many handshakes are under way at once, new peers first have to prove that
+they receive at their address. A flood can still keep others from connecting.
+
+A server gets no more power over the laptop than ssh would give it. link serves
+all hosts, so it limits what it holds for each tab. What a server can do is
+imitate a cover or ssh's prompts, because they appear in a window that it draws
+on. The same goes for programs that run there.
+
+A ticket is as good as the ssh login that got it, but separate from then on:
+removing the ssh key does not end it, and sshd's rules and logs do not cover it.
+Deleting its file in `$XDG_RUNTIME_DIR/limpet/tickets` ends it within a minute.
+
+Someone who controls the network can make tabs ask for a new ticket and thereby
+drop what was typed offline. They gain nothing else, since ssh checks the host.
 
 ## Output
 

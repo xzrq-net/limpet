@@ -72,6 +72,8 @@ pub fn server(key: &Key, protocol: &[u8]) -> Result<QuicServerConfig> {
         .with_client_cert_verifier(Arc::new(any))
         .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(key.certified.clone())));
     config.alpn_protocols = vec![protocol.into()];
+    // link never resumes.
+    config.send_tls13_tickets = 0;
     Ok(config.try_into()?)
 }
 

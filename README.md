@@ -34,6 +34,7 @@ inputs.limpet.url = "github:xzrq-net/limpet";
 ```
 
 If you make it follow your own nixpkgs, that needs `libghostty-vt` 1.0 or later.
+1.1 fixes a bug that lets hostile output end the shell it is printed in.
 
 **Server**, in NixOS:
 
@@ -80,9 +81,13 @@ The same package has scripts for bash and fish.
   suits you: `systemctl --user restart limpet-link`. `limpet-gate` can restart at
   any time. If tabs say that the host runs a different version, upgrade both
   sides and restart `limpet-link`.
+- **Taking access away.** A laptop can connect for up to 20 hours after its last
+  ssh login, even if you remove its key from `authorized_keys`. To end that
+  within a minute, also delete its file in `$XDG_RUNTIME_DIR/limpet/tickets` on
+  the server. What it left running stays.
 - **Laptops need different host names**, or set `services.limpet-link.laptop`.
   The server ends shells that a laptop no longer has open, and tells laptops
-  apart by name.
+  apart by name, of at most 40 characters.
 - **A laptop that never comes back** leaves its shells running until the server
   reboots. They are in `systemctl --user status limpet-gate`.
 - **When something will not connect**, look at `journalctl --user -u limpet-link`

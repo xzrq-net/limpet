@@ -17,7 +17,13 @@ use std::{
 use anyhow::{Context, Result, bail};
 use aws_lc_rs::hmac;
 use quinn::{Connection, Endpoint, EndpointConfig, RecvStream, SendStream, ServerConfig, TransportConfig};
-use tokio::{io::copy, net::UnixStream, process::Command};
+use tokio::{
+    io::copy,
+    net::UnixStream,
+    process::Command,
+    sync::{Semaphore, watch},
+    time::{sleep, timeout},
+};
 
 use crate::{
     runtime_dir,
@@ -26,6 +32,15 @@ use crate::{
     wire::{self, Attach, EXPIRED, Enrollment, Exit, FromShell, Id, Tabs, ToShell, Welcome},
 };
 
+/// Handshakes under way before the next peer has to show that it receives at its address, which takes a round trip.
+const BUSY: usize = 32;
+/// Handshakes under way before others are ignored.
+const FULL: usize = 1000;
+/// How long one may take.
+const HANDSHAKE: Duration = Duration::from_secs(5);
+/// For a laptop. One per tab.
+const STREAMS: u32 = 10_000;
+
 pub async fn run(listen: SocketAddr, ticket_seconds: u64) -> Result<()> {
     let dir = runtime_dir()?;
     let pkcs8 = private_key(&dir.join("gate.key"))?;
@@ -33,7 +48,10 @@ pub async fn run(listen: SocketAddr, ticket_seconds: u64) -> Result<()> {
 
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
-    transport.max_concurrent_bidi_streams(10_000u32.into()); // one per tab
+    // Memory for all of these is set aside as soon as anyone says hello, so STREAMS has to wait for the ticket.
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.datagram_receive_buffer_size(None);
     let mut server = ServerConfig::with_crypto(Arc::new(tls::server(&key, wire::PROTOCOL)?));
     server.transport_config(Arc::new(transport));
 
@@ -49,12 +67,24 @@ pub async fn run(listen: SocketAddr, ticket_seconds: u64) -> Result<()> {
     Gate { enrollment: Enrollment { gate_key: key.public, port }, ticket_seconds }.publish(&dir)?;
     eprintln!("listening on UDP port {port}");
 
+    let handshakes = Arc::new(Semaphore::new(FULL));
+    let arrivals = Arc::new(watch::Sender::new(()));
     while let Some(incoming) = endpoint.accept().await {
-        let dir = dir.clone();
+        if handshakes.available_permits() <= FULL - BUSY && incoming.may_retry() {
+            _ = incoming.retry();
+            continue;
+        }
+        let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
+            incoming.ignore();
+            continue;
+        };
+        let (dir, arrivals) = (dir.clone(), arrivals.clone());
         tokio::spawn(async move {
-            let from = incoming.remote_address();
-            if let Err(e) = async { serve(&dir, incoming.await?).await }.await {
-                eprintln!("{from}: {e:#}");
+            let connection = timeout(HANDSHAKE, incoming).await;
+            drop(handshake);
+            // Strangers do not get to write to the log. link says what went wrong.
+            if let Ok(Ok(connection)) = connection {
+                serve(&dir, connection, &arrivals).await;
             }
         });
     }
@@ -78,6 +108,7 @@ fn private_key(path: &Path) -> Result<Vec<u8>> {
 #[derive(Clone)]
 struct Laptop {
     dir: PathBuf,
+    name: String,
     key: String,
     /// Where the sockets of its shells are.
     shells: PathBuf,
@@ -87,37 +118,48 @@ impl Laptop {
     /// Check this right before starting or ending shells. What an earlier link sent can arrive when a new one has taken
     /// over, which it did by getting a ticket that replaced the old one.
     fn has_ticket(&self) -> bool {
-        Ticket::live(&self.dir, &self.key).is_some()
+        self.ticket().is_some()
     }
-}
 
-/// Serves one connection until it ends or its ticket runs out.
-async fn serve(dir: &Path, connection: Connection) -> Result<()> {
-    let key = tls::peer(&connection).context("no key")?;
-    if let Some(Ticket { laptop, .. }) = Ticket::live(dir, &key) {
-        eprintln!("{laptop}: connected from {}", connection.remote_address());
-        let shells = dir.join("shells").join(&laptop);
-        fs::create_dir_all(&shells)?;
-        tokio::select! {
-            () = expiry(dir, &key) => {}
-            result = streams(Laptop { dir: dir.into(), key: key.clone(), shells }, &connection) => {
-                result.with_context(|| laptop)?;
+    fn ticket(&self) -> Option<Duration> {
+        Ticket::remaining(&self.dir, &self.name, &self.key)
+    }
+
+    /// Returns when the ticket has expired or been replaced. A replacement shows when its owner arrives.
+    async fn expiry(&self, mut arrivals: watch::Receiver<()>) {
+        while let Some(left) = self.ticket() {
+            tokio::select! {
+                // Short sleeps, because expiry goes by the wall clock and sleep does not.
+                () = sleep(left.min(Duration::from_secs(60))) => {}
+                _ = arrivals.changed() => {}
             }
         }
     }
-    connection.close(EXPIRED.into(), b"no live ticket");
-    Ok(())
 }
 
-async fn expiry(dir: &Path, key: &str) {
-    while let Some(left) = Ticket::live(dir, key).and_then(|t| t.remaining()) {
-        // Short sleeps, because expiry goes by the wall clock and sleep does not.
-        tokio::time::sleep(left.min(Duration::from_secs(60))).await;
+/// Serves one connection until it ends or its ticket does.
+async fn serve(dir: &Path, connection: Connection, arrivals: &watch::Sender<()>) {
+    if let Some(key) = tls::peer(&connection)
+        && let Some(name) = Ticket::holder(dir, &key)
+    {
+        eprintln!("{name}: connected from {}", connection.remote_address());
+        arrivals.send_replace(());
+        connection.set_max_concurrent_bi_streams(STREAMS.into());
+        let laptop = Laptop { dir: dir.into(), shells: dir.join("shells").join(&name), name, key };
+        tokio::select! {
+            () = laptop.expiry(arrivals.subscribe()) => eprintln!("{}: no live ticket any more", laptop.name),
+            result = streams(&laptop, &connection) => if let Err(e) = result {
+                // This can quote the other side.
+                eprintln!("{}: {}", laptop.name, format!("{e:#}").escape_debug());
+            },
+        }
     }
+    connection.close(EXPIRED.into(), b"no live ticket");
 }
 
 /// Returns when there is no ticket any more.
-async fn streams(laptop: Laptop, connection: &Connection) -> Result<()> {
+async fn streams(laptop: &Laptop, connection: &Connection) -> Result<()> {
+    fs::create_dir_all(&laptop.shells)?;
     let (mut to_link, mut from_link) = connection.accept_bi().await?;
     let latest = Arc::new(Mutex::new(None));
     let tabs = async {

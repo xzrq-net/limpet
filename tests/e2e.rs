@@ -104,6 +104,7 @@ struct World {
     dir: TempDir,
     relay: Relay,
     link: Option<Child>,
+    other_link: Option<Child>,
     gate: Option<Child>,
 }
 
@@ -137,7 +138,7 @@ XDG_RUNTIME_DIR={dir}/server exec {LIMPET} "$@"
         fs::write(&ssh, script).unwrap();
         fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("/bin/sh", dir.path().join("bin/sh")).unwrap();
-        let mut world = Self { dir, relay: Relay::start(), link: None, gate: None };
+        let mut world = Self { dir, relay: Relay::start(), link: None, other_link: None, gate: None };
         world.start_gate(seconds);
         world.start_link();
         world
@@ -220,13 +221,17 @@ XDG_RUNTIME_DIR={dir}/server exec {LIMPET} "$@"
     }
 
     fn launch(&self, host: &str, directory: &Path) -> Window {
+        self.launch_on("laptop", host, directory)
+    }
+
+    fn launch_on(&self, laptop: &str, host: &str, directory: &Path) -> Window {
         let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
         let pty = openpt(flags).unwrap();
         grantpt(&pty).unwrap();
         unlockpt(&pty).unwrap();
         tcsetwinsize(&pty, Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 }).unwrap();
         let slave = ioctl_tiocgptpeer(&pty, flags).unwrap();
-        let mut command = self.limpet("laptop");
+        let mut command = self.limpet(laptop);
         command.arg(host).current_dir(directory).env("TERM", "xterm-ghostty");
         command.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
         // SAFETY: only system calls.
@@ -258,6 +263,7 @@ impl Drop for World {
             eprintln!("link: {}\ngate: {}", self.log("link"), self.log("gate"));
         }
         self.stop_link();
+        stop(self.other_link.take());
         self.stop_gate();
         for shell in self.shells() {
             // A frame of one byte: ToShell::Hangup.
@@ -865,6 +871,53 @@ fn shells_live_exactly_as_long_as_their_tabs() {
             scope.spawn(move || run(seed));
         }
     });
+}
+
+#[test]
+fn a_new_ticket_ends_the_connection_of_the_old_one() {
+    let mut world = World::new();
+    let mut old = world.open("box");
+    let shell = old.pid();
+    // Another link by the same name.
+    let ready = world.path("other/limpet/link.sock");
+    fs::create_dir(world.path("other")).unwrap();
+    world.other_link = Some(world.start("other", &["link", "--laptop", "laptop"], &ready));
+    let mut new = world.launch_on("other", "box", &world.path("home"));
+    new.expect(PROMPT);
+    old.expect("Press Enter to renew");
+    shell.wait_until_gone();
+    new.run("true");
+}
+
+#[test]
+fn strangers_cost_little_memory() {
+    let world = World::new();
+    let gate = world.gate.as_ref().unwrap().id();
+    let memory = || {
+        let status = fs::read_to_string(format!("/proc/{gate}/status")).unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+        line.trim().strip_suffix(" kB").unwrap().parse::<usize>().unwrap() >> 10
+    };
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&rustls::version::TLS13]);
+    let tls = tls.unwrap().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
+    let tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let config = quinn::ClientConfig::new(Arc::new(tls));
+    let (gate, now) = (SocketAddr::from(([127, 0, 0, 1], world.relay.port)), Instant::now());
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let before = memory();
+    for _ in 0..1000 {
+        let mut endpoint = quinn_proto::Endpoint::new(Arc::default(), None, true, None);
+        let (_, mut connection) = endpoint.connect(now, config.clone(), gate, "limpet").unwrap();
+        // The first packet has only a part of the greeting, so gate has to wait for more.
+        let mut packet = Vec::new();
+        let size = connection.poll_transmit(now, 1, &mut packet).unwrap().size;
+        socket.send_to(&packet[..size], gate).unwrap();
+    }
+    // Others still get in, and by then gate has seen all of that.
+    world.open("box");
+    let used = memory().saturating_sub(before);
+    assert!(used < 50, "{used} MB");
 }
 
 #[test]

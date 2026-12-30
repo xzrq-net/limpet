@@ -20,6 +20,10 @@ impl Input {
         self.start + self.bytes.len() as u64
     }
 
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub fn typed(&mut self, bytes: &[u8]) {
         if self.offline.is_none() {
             return self.bytes.extend(bytes);
@@ -77,9 +81,17 @@ fn without_reports(mut input: &[u8]) -> (Vec<u8>, usize) {
             [0x1b, b'[', b'I' | b'O', ..] => Some(3),
             // Three bytes of coordinates follow.
             [0x1b, b'[', b'M', rest @ ..] => (rest.len() >= 3).then_some(6),
-            [0x1b, b'[', b'<' | b'0'..=b'9', rest @ ..] => {
+            [0x1b, b'[', kind @ (b'<' | b'0'..=b'9'), rest @ ..] => {
                 let end = rest.iter().position(|b| !matches!(b, b'0'..=b'9' | b';'));
-                end.map(|end| if matches!(rest[end], b'M' | b'm') { end + 4 } else { 0 })
+                end.map(|end| {
+                    // The older kind has nothing but its three numbers to tell it from colors in a paste.
+                    let report = match rest[end] {
+                        b'M' => *kind == b'<' || rest[..end].iter().filter(|&&b| b == b';').count() == 2,
+                        b'm' => *kind == b'<',
+                        _ => false,
+                    };
+                    if report { end + 4 } else { 0 }
+                })
             }
             _ => Some(0),
         };
@@ -207,12 +219,13 @@ mod tests {
         /// However the reads fall.
         #[test]
         fn drops_reports_typed_offline(
-            parts in prop::collection::vec(0usize..14, 0..40), cuts in prop::collection::vec(1usize..12, 1..50),
+            parts in prop::collection::vec(0usize..17, 0..40), cuts in prop::collection::vec(1usize..12, 1..50),
         ) {
             let kept = [
                 "a", "\r", "\x1b", "\x1b[A", "\x1b[97;5u", "\x1b[200~x\x1b[201~", "\x1bOP", "\x1b[1;5R", "\x1b[?62;22c",
+                "\x1b[0m", "\x1b[38;5;1m",
             ];
-            let dropped = ["\x1b[I", "\x1b[O", "\x1b[<35;10;5M", "\x1b[<0;1;1m", "\x1b[M !!"];
+            let dropped = ["\x1b[I", "\x1b[O", "\x1b[<35;10;5M", "\x1b[<0;1;1m", "\x1b[M !!", "\x1b[32;10;5M"];
             let mut input = Input::default();
             input.typed(b"\x1b[<1;2;3Monline");
             input.went_offline();

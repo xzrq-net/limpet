@@ -12,7 +12,15 @@ mod tls;
 mod vt;
 mod wire;
 
-use std::{env, fs, io, net::SocketAddr, os::fd::OwnedFd, path::PathBuf, process};
+use std::{
+    env,
+    fs::{self, Permissions},
+    io,
+    net::SocketAddr,
+    os::{fd::OwnedFd, unix::fs::PermissionsExt},
+    path::PathBuf,
+    process,
+};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -59,7 +67,7 @@ async fn main() -> Result<()> {
         Some(Service::Link { laptop }) => link::run(laptop).await,
         Some(Service::Gate { listen, ticket_seconds }) => gate::run(listen, ticket_seconds).await,
         Some(Service::Shell { path }) => shell::run(path).await,
-        Some(Service::Enroll { laptop, key }) => enroll::run(laptop, &key),
+        Some(Service::Enroll { laptop, key }) => enroll::run(&laptop, key),
         None => {
             let status = tab::run(&args.host.context("no host")?).await?;
             process::exit(status)
@@ -72,6 +80,8 @@ async fn main() -> Result<()> {
 fn runtime_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?).join("limpet");
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    // Fails if it is someone else's, should XDG_RUNTIME_DIR be a place that others can write to.
+    fs::set_permissions(&dir, Permissions::from_mode(0o700)).with_context(|| format!("protect {}", dir.display()))?;
     Ok(dir)
 }
 

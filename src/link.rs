@@ -1,7 +1,7 @@
 //! The laptop's service: one connection per host, and for each tab how far its window and its input have got.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     future::pending,
     net::SocketAddr,
@@ -36,6 +36,9 @@ use crate::{
 
 /// Input sent but not yet acknowledged. The rest of a large paste waits here.
 const INPUT_IN_FLIGHT: usize = 1 << 20;
+/// The most that link holds for a tab, be it input or a redraw, before giving up on it. Otherwise one bad server could end
+/// the tabs of all hosts by using up memory. A redraw can include an unfinished escape sequence of 65 MB.
+const HELD: usize = 128 << 20;
 /// Between attempts to connect to a host, and to a shell on a host that is connected.
 const RETRY: Duration = Duration::from_secs(1);
 /// The same when no tab is waiting, only shells to hang up.
@@ -165,6 +168,13 @@ impl Link {
     }
 }
 
+/// Hosts that are not this server under another name. Their tabs are none of its business.
+fn elsewhere(hosts: &HashMap<String, Arc<Host>>, gate_key: &str) -> HashSet<String> {
+    // Without a key, it might be.
+    let differs = |host: &Host| host.gate.lock().unwrap().as_ref().is_some_and(|gate| gate.gate_key != gate_key);
+    hosts.values().filter(|host| differs(host)).map(|host| host.name.clone()).collect()
+}
+
 /// Connects while there are tabs, and after that until gate has heard that they closed.
 async fn stay_connected(link: Arc<Link>, host: Arc<Host>) {
     let mut state = host.state.subscribe();
@@ -213,6 +223,10 @@ async fn connect(link: &Link, host: &Host) -> Result<Connection, State> {
     let mut transport = TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
     transport.max_idle_timeout(Some(quinn::VarInt::from_u32(10_000).into()));
+    // Only link opens streams.
+    transport.max_concurrent_bidi_streams(0u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.datagram_receive_buffer_size(None);
     // The first retransmission comes after three times this.
     transport.initial_rtt(Duration::from_millis(100));
     config.transport_config(Arc::new(transport));
@@ -268,12 +282,15 @@ impl From<ConnectionError> for State {
 async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
     let mut tabs = link.tabs.subscribe();
     let inform = async {
+        let gate_key = host.gate.lock().unwrap().as_ref().context("not enrolled")?.gate_key.clone();
         let (mut to_gate, mut from_gate) = connection.open_bi().await?;
         let mut online = false;
         loop {
             let list = {
+                let elsewhere = elsewhere(&link.hosts.lock().unwrap(), &gate_key);
                 let tabs = tabs.borrow_and_update();
-                Tabs { link: link.id, open: tabs.open.keys().copied().collect(), next: tabs.next }
+                let open = tabs.open.iter().filter(|(_, host)| !elsewhere.contains(*host)).map(|(&tab, _)| tab);
+                Tabs { link: link.id, open: open.collect(), next: tabs.next }
             };
             wire::send(&mut to_gate, &list).await?;
             wire::recv::<Welcome>(&mut from_gate).await?.context("gate closed its first stream")?;
@@ -295,7 +312,8 @@ async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
         // First, because when the connection ends inform fails too, but does not know why.
         biased;
         why = connection.closed() => {
-            eprintln!("{}: disconnected: {why}", host.name);
+            // This can quote gate.
+            eprintln!("{}: disconnected: {}", host.name, why.to_string().escape_debug());
             return why.into();
         }
         result = inform => result,
@@ -307,7 +325,7 @@ async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
             State::Idle
         }
         Err(e) => {
-            eprintln!("{}: disconnected: {e:#}", host.name);
+            eprintln!("{}: disconnected: {}", host.name, format!("{e:#}").escape_debug());
             connection.close(0u32.into(), b"");
             State::Offline
         }
@@ -575,7 +593,10 @@ impl Tab {
             TabToLink::Open { .. } => bail!("second Open"),
             // Under any other cover, keys are not encoded the way the program asked for. The tab sends none then, but may
             // not have seen this cover yet.
-            TabToLink::Input(bytes) if matches!(self.cover, None | Some(Cover::Connecting)) => self.input.typed(&bytes),
+            TabToLink::Input(bytes) if matches!(self.cover, None | Some(Cover::Connecting)) => {
+                ensure!(self.input.len() + bytes.len() <= HELD, "too much input waiting");
+                self.input.typed(&bytes);
+            }
             TabToLink::Input(_) => {}
             TabToLink::Resize(size) => self.size = size,
             TabToLink::Renew => self.enroll(link).await?,
@@ -640,7 +661,10 @@ impl Tab {
                 self.input.went_online();
                 shell.input = Some(input);
             }
-            FromShell::Restore(bytes) => shell.restore.extend(bytes),
+            FromShell::Restore(bytes) => {
+                ensure!(shell.restore.len() + bytes.len() <= HELD, "endless redraw");
+                shell.restore.extend(bytes);
+            }
             FromShell::Resumed { output } => {
                 let restore = std::mem::take(&mut shell.restore);
                 if !restore.is_empty() {
@@ -659,7 +683,10 @@ impl Tab {
                 self.output += bytes.len() as u64;
                 slot.send(LinkToTab::Output(bytes));
             }
-            FromShell::InputAck(input) => self.input.acknowledge(input)?,
+            FromShell::InputAck(input) => {
+                ensure!(shell.input.is_some_and(|sent| input <= sent), "acknowledged input that was not sent");
+                self.input.acknowledge(input)?;
+            }
             FromShell::Exit(_) => bail!("exit is not output"),
         }
         Ok(())
@@ -700,6 +727,23 @@ impl Tab {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knows_which_hosts_are_other_servers() {
+        let host = |name: &str, gate_key: Option<&str>| {
+            let gate = gate_key.map(|key| Enrollment { gate_key: key.into(), port: 1 });
+            let host = Host {
+                name: name.into(),
+                gate: Mutex::new(gate),
+                state: watch::Sender::new(State::Offline),
+                new_tab: Notify::new(),
+                trouble: Mutex::default(),
+            };
+            (name.into(), Arc::new(host))
+        };
+        let hosts = [host("a", Some("1")), host("alias", Some("1")), host("b", Some("2")), host("new", None)].into();
+        assert_eq!(elsewhere(&hosts, "1"), HashSet::from(["b".into()]));
+    }
 
     /// Connects to a gate with this key that speaks this protocol, having pinned the key of `pinned`.
     async fn refusal(gate: &tls::Key, protocol: &[u8], pinned: &tls::Key) -> Result<Connection, State> {

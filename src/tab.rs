@@ -21,7 +21,7 @@ use rustix::{
     termios::{OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcgetwinsize, tcsetattr},
 };
 use tokio::{
-    io::unix::AsyncFd,
+    io::{AsyncReadExt, unix::AsyncFd},
     net::UnixStream,
     process::Command,
     select,
@@ -117,7 +117,7 @@ pub async fn run(host: &str) -> Result<i32> {
                     to_link.send(TabToLink::Enrolled(result)).await?;
                 }
                 LinkToTab::Exit(Exit::Code(code)) => return Ok(code),
-                LinkToTab::Exit(Exit::Signal(signal)) => return Ok(128 + signal),
+                LinkToTab::Exit(Exit::Signal(signal)) => return Ok(128 + (signal & 0x7f)),
                 LinkToTab::Exit(Exit::Lost) => {
                     window.lost(&mut buf).await?;
                     return Ok(1);
@@ -227,29 +227,36 @@ impl Window<'_> {
     }
 }
 
+/// More than any login prints before the answer.
+const ANSWER: u64 = 1 << 20;
+
 /// Runs ssh in the window, as if from a local shell, so that it can ask for whatever it needs.
 async fn enroll(tty: &Tty, host: &str, laptop: &str, public_key: &str) -> Result<Result<Enrollment, String>> {
     // Ctrl-c is for ssh. A handler, unlike ignoring the signal, is not inherited.
     let _signals: [Signal; 2] = [signal(SignalKind::interrupt())?, signal(SignalKind::quit())?];
     tty.set(&tty.cooked)?;
     let ssh = Command::new("ssh")
-        .args(["-T", "-S", "none", "-o", "ClearAllForwardings=yes", "--", host])
+        .args(["-T", "-a", "-x", "-S", "none", "-o", "ClearAllForwardings=yes", "-o", "RemoteCommand=none", "--", host])
         .args(["limpet", "enroll", laptop, public_key])
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
         .spawn();
-    let output = match ssh {
-        Ok(ssh) => ssh.wait_with_output().await,
-        Err(e) => Err(e),
-    };
+    let output = async {
+        let (mut ssh, mut output) = (ssh?, Vec::new());
+        let stdout = ssh.stdout.take().expect("is piped");
+        // Closes the pipe afterwards, so that a server that never stops is stopped.
+        stdout.take(ANSWER).read_to_end(&mut output).await?;
+        io::Result::Ok((ssh.wait().await?, String::from_utf8_lossy(&output).into_owned()))
+    }
+    .await;
     tty.set(&tty.raw)?;
     Ok(match output {
         Err(e) => Err(format!("could not run ssh: {e}")),
-        Ok(output) => match enroll::answer(&String::from_utf8_lossy(&output.stdout)) {
+        Ok((status, output)) => match enroll::answer(&output) {
             Some(enrollment) => Ok(enrollment),
-            None if output.status.success() => Err("ssh worked but limpet did not answer".into()),
-            None => Err(format!("ssh failed ({})", output.status)),
+            None if status.success() => Err("ssh worked but limpet did not answer".into()),
+            None => Err(format!("ssh failed ({status})")),
         },
     })
 }

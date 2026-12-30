@@ -131,6 +131,7 @@ impl Session {
         // The final ack may have been lost. Those bytes were drawn at the old size.
         self.advance(output)?;
         self.resize(size)?;
+        self.screen.limit_continuation();
         let mut restore = if overlay == Overlay::Bar { HIDE_BAR.to_vec() } else { Vec::new() };
         restore.extend(match overlay {
             _ if output < self.start => self.screen.seam()?,
@@ -399,6 +400,29 @@ mod tests {
         w.resume(s.attach(w.output, Overlay::Cover, new).unwrap());
         w.vt.assert_matches(&reference.vt, true, &[]);
         w.vt.primary().assert_matches(&reference.vt.primary(), true, &[]);
+    }
+
+    #[test]
+    fn survives_an_endless_sequence() {
+        for overlay in [Overlay::Nothing, Overlay::Bar, Overlay::Cover] {
+            let mut s = Session::with_limits(SIZE, 1 << 20, 100).unwrap();
+            let mut window = Window::new();
+            window.resume(s.attach(0, Overlay::Nothing, SIZE).unwrap());
+            s.feed(b"before\r\n\x1b_G").unwrap();
+            for _ in 0..70 {
+                window.drain(&s);
+                s.ack(window.output).unwrap();
+                s.feed(&[b'a'; 1 << 20]).unwrap();
+            }
+            window.drain(&s);
+            s.detach();
+            window.draw(overlay);
+            window.resume(s.attach(window.output, overlay, SIZE).unwrap());
+            s.feed(b"\x1b\\\r\nafter").unwrap();
+            window.drain(&s);
+            s.ack(window.output).unwrap();
+            window.vt.assert_matches(&s.screen, false, &[]);
+        }
     }
 
     proptest! {

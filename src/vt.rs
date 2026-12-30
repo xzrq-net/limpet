@@ -49,7 +49,7 @@ impl Drop for Terminal {
     }
 }
 
-// Match the default continuation limit of the 1.0.2 snapshot decoder
+// Match the default continuation limit of the snapshot decoder
 // (the maximum APC payload, including the kitty graphics protocol).
 const CONTINUATION_LIMIT: usize = 65 << 20;
 const CANCEL: &[u8] = b"\x18\x1b\\";
@@ -82,6 +82,16 @@ impl Terminal {
         t.set_limit(GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, CONTINUATION_LIMIT)?;
         t.set_limit(GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, history)?;
         t.retain_history(false)?;
+        // Turns images off. The formatter cannot redraw them, and an unfinished one can take hundreds of megabytes.
+        let images = 0u64;
+        // SAFETY: this option takes a uint64_t copied during the call.
+        unsafe {
+            check(ghostty_terminal_set(
+                raw,
+                GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+                (&raw const images).cast(),
+            ))?
+        }
         Ok(t)
     }
 
@@ -139,6 +149,13 @@ impl Terminal {
     pub fn continuation(&self) -> Result<Vec<u8>> {
         // SAFETY: live terminal with tracking enabled, default allocator and valid out parameters.
         unsafe { allocated(|p, n| ghostty_terminal_continuation_alloc(self.raw, null(), p, n)) }
+    }
+
+    /// Drops an unfinished escape sequence that is too long to replay. What follows is then text here and in the window.
+    pub fn limit_continuation(&mut self) {
+        if self.continuation().is_err() {
+            self.write(CANCEL);
+        }
     }
 
     // SAFETY: callers must match the output type in terminal.h, including any input fields.

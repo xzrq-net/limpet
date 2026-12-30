@@ -11,10 +11,10 @@ use crate::{
 /// Starts the answer, because the login shell may print lines of its own.
 const MARK: &str = "limpet-enrolled ";
 
-pub fn run(laptop: String, key: &str) -> Result<()> {
+pub fn run(laptop: &str, key: String) -> Result<()> {
     let dir = runtime_dir()?;
     let gate = Gate::find(&dir)?;
-    Ticket::issue(&dir, key, laptop, gate.ticket_seconds)?;
+    Ticket::issue(&dir, laptop, key, gate.ticket_seconds)?;
     println!("{MARK}{}", serde_json::to_string(&gate.enrollment)?);
     Ok(())
 }

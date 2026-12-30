@@ -1,7 +1,7 @@
 use std::{env, path::PathBuf};
 
 fn main() {
-    let vt = pkg_config::probe_library("libghostty-vt").expect("find libghostty-vt");
+    let vt = pkg_config::Config::new().atleast_version("1.0").probe("libghostty-vt").expect("find libghostty-vt 1.0");
     let bindings = bindgen::Builder::default()
         .header_contents("vt.h", "#include <ghostty/vt.h>")
         .clang_args(vt.include_paths.iter().map(|p| format!("-I{}", p.display())))
