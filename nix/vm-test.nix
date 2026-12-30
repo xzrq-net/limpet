@@ -70,6 +70,8 @@ in {
     on_screen("one", "alice@server")
     type("one", "echo tty=$SSH_TTY from=$SSH_CONNECTION")
     on_screen("one", "tty=/dev/pts/")
+    type("one", "echo bus=$DBUS_SESSION_BUS_ADDRESS")
+    on_screen("one", "bus=unix:")
 
     # The ssh login that enrolled is long gone. Without lingering, logind would by now be stopping everything.
     server.wait_until_fails("pgrep -u alice sshd")

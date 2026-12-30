@@ -57,8 +57,6 @@ struct Shell {
     pty: AsyncFd<OwnedFd>,
     session: Session,
     client: Option<Client>,
-    /// Output that a window is known to have.
-    acknowledged: u64,
     /// Input the pty has taken, and input it has yet to take.
     written: u64,
     typed: VecDeque<u8>,
@@ -84,12 +82,15 @@ pub async fn run(path: PathBuf) -> Result<()> {
         pty: async_fd(pty)?,
         session: Session::new(attach.size)?,
         client: None,
-        acknowledged: 0,
         written: 0,
         typed: VecDeque::new(),
         exit: None,
         output_left: usize::MAX,
     };
+    // As part of the output, so that it is restored like any other title.
+    shell.session.feed(format!("\x1b]2;{}\x1b\\", start.title).as_bytes())?;
+    // The program may ask for the size before anything else.
+    resize(&shell.pty, attach.size)?;
     let mut program = match spawn(&path, start, &slave) {
         Ok(program) => Some(program),
         Err(e) => {
@@ -145,12 +146,11 @@ pub async fn run(path: PathBuf) -> Result<()> {
 
 impl Shell {
     fn attach(&mut self, attach: Attach, stream: UnixStream) -> Result<()> {
-        if attach.output < self.acknowledged {
+        if attach.output < self.session.acked() {
             // It was held up on an old connection, and the window has moved on.
             return Ok(());
         }
         self.detach();
-        self.acknowledged = attach.output;
         // link sends again what the pty has not had.
         self.typed.clear();
         let resume = self.session.attach(attach.output, attach.covered, attach.size)?;
@@ -178,10 +178,7 @@ impl Shell {
     fn receive(&mut self, frame: ToShell) -> Result<()> {
         match frame {
             ToShell::Input(bytes) => self.typed.extend(bytes),
-            ToShell::OutputAck(output) => {
-                self.session.ack(output)?;
-                self.acknowledged = output;
-            }
+            ToShell::OutputAck(output) => self.session.ack(output)?,
             ToShell::Resize(size) => {
                 self.session.resize(size)?;
                 resize(&self.pty, size)?;
@@ -293,8 +290,18 @@ fn spawn(path: &Path, start: Start, slave: &OwnedFd) -> Result<Child> {
     command.arg0(format!("-{name}")).current_dir(directory);
     // Start with what a login provides, without what systemd told gate about itself.
     command.env_clear();
-    for name in ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "XDG_RUNTIME_DIR", "SSH_CLIENT", "SSH_CONNECTION"]
-    {
+    for name in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "PATH",
+        "LANG",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SSH_CLIENT",
+        "SSH_CONNECTION",
+    ] {
         command.envs(env::var_os(name).map(|value| (name, value)));
     }
     command.env("SSH_TTY", OsStr::from_bytes(ttyname(slave, Vec::new())?.to_bytes()));

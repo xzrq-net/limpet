@@ -547,6 +547,9 @@ impl Tab {
         });
         if first {
             self.enrolling = true;
+            // The tab is busy with ssh and takes nothing else, so leave nothing that could send to it.
+            self.shell = None;
+            self.held = None;
             self.cover = Some(Cover::Renewing);
             let (laptop, public_key) = (link.laptop.clone(), link.key.public.clone());
             self.to_tab.send(LinkToTab::Enroll { laptop, public_key }).await?;

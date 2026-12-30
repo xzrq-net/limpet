@@ -222,14 +222,14 @@ XDG_RUNTIME_DIR={dir}/server exec {LIMPET} "$@"
         let screen = Arc::new(Screen::default());
         let mut from = File::from(pty.try_clone().unwrap());
         let shared = screen.clone();
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let mut buf = [0; 65536];
             while let Ok(n @ 1..) = from.read(&mut buf) {
                 shared.output.lock().unwrap().extend(&buf[..n]);
                 shared.changed.notify_all();
             }
         });
-        Window { tab, pty: Some(pty), screen, seen: 0 }
+        Window { tab, pty: Some(pty), screen, reader: Some(reader), seen: 0 }
     }
 }
 
@@ -274,6 +274,8 @@ struct Window {
     tab: Child,
     pty: Option<OwnedFd>,
     screen: Arc<Screen>,
+    /// Ends when the terminal has no more output and nothing has it open.
+    reader: Option<thread::JoinHandle<()>>,
     /// How much of the output `expect` has gone through.
     seen: usize,
 }
@@ -322,12 +324,14 @@ impl Window {
         self.tab.wait().unwrap();
     }
 
+    /// Waits for the tab to exit and all its output to arrive.
     fn exit(&mut self) -> ExitStatus {
         let mut status = None;
         eventually("tab to exit", || {
             status = self.tab.try_wait().unwrap();
             status.is_some()
         });
+        self.reader.take().unwrap().join().unwrap();
         status.unwrap()
     }
 
@@ -432,6 +436,21 @@ fn stays_connected_only_while_there_are_tabs() {
     eventually("link to disconnect", || world.log("link").contains("disconnected: no tabs"));
     world.open("box").run("true");
     assert_eq!(world.enrollments(), 1);
+}
+
+#[test]
+fn starts_with_a_size_and_a_title() {
+    let world = World::new();
+    let shell = world.path("bin/sh");
+    fs::remove_file(&shell).unwrap();
+    fs::write(&shell, "#!/bin/sh\necho size-$(stty size | tr ' ' x)\nexec /bin/sh -l\n").unwrap();
+    fs::set_permissions(&shell, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut window = world.open("box");
+    window.run("true");
+    let output = window.all();
+    assert!(output.contains("size-24x80"));
+    let title = output.rsplit("\x1b]2;").next().unwrap();
+    assert!(title.starts_with("box\x1b\\"), "covers leave the title alone");
 }
 
 #[test]

@@ -61,7 +61,6 @@ async fn main() -> Result<()> {
         Some(Service::Enroll { laptop, key }) => enroll::run(laptop, &key),
         None => {
             let status = tab::run(&args.host.context("no host")?).await?;
-            // Skips waiting for a read of the terminal or of ssh that will never finish.
             process::exit(status)
         }
     }

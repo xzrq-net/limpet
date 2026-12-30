@@ -49,7 +49,8 @@ impl Ticket {
         for old in fs::read_dir(&tickets)? {
             let old = old?.path();
             if read::<Ticket>(&old).is_ok_and(|t| t.remaining().is_none()) {
-                fs::remove_file(old)?;
+                // Another enrollment may have been faster.
+                _ = fs::remove_file(old);
             }
         }
         write(&tickets.join(key), &Ticket { laptop, expires: now() + seconds })

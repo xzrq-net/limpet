@@ -67,6 +67,8 @@ pub struct Size {
 /// How a shell comes to exist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Start {
+    /// The window's title until a program sets one.
+    pub title: String,
     /// Terminal-describing variables such as `TERM` and `COLORTERM`.
     pub env: Vec<(String, String)>,
     /// Start in the current directory of this shell, if it exists.

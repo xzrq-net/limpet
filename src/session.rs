@@ -88,6 +88,11 @@ impl Session {
         self.start + self.tail.len() as u64
     }
 
+    /// Output that a window is known to have.
+    pub fn acked(&self) -> u64 {
+        self.acked
+    }
+
     pub fn ack(&mut self, output: u64) -> Result<()> {
         ensure!(self.attached, "detached");
         self.advance(output)

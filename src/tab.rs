@@ -40,13 +40,14 @@ pub async fn run(host: &str) -> Result<i32> {
 
     let tty = Tty::open()?;
     // Before asking for the size, because window managers often resize a new window at once.
-    let mut resized = signal(SignalKind::window_change())?;
+    let mut resizes = signal(SignalKind::window_change())?;
+    let mut resized = false;
     let mut window = Window { tty: &tty, host, cover: None, held: Vec::new() };
     window.tty.write(format!("\x1b]2;{host}\x1b\\").as_bytes()).await?;
 
     let env = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
     let env = env.iter().filter_map(|&name| Some((name.into(), env::var(name).ok()?))).collect();
-    let start = Start { env, beside: neighbour(&dir) };
+    let start = Start { title: host.into(), env, beside: neighbour(&dir) };
     to_link.send(TabToLink::Open { host: host.into(), size: tty.size()?, start }).await?;
     let Some(LinkToTab::Opened { id }) = from_link.recv().await else {
         bail!("limpet link hung up; if limpet was upgraded, restart it (this closes its tabs)");
@@ -64,7 +65,12 @@ pub async fn run(host: &str) -> Result<i32> {
                     slot.send(frame);
                 }
             }
-            _ = resized.recv() => to_link.send(TabToLink::Resize(tty.size()?)).await?,
+            _ = resizes.recv() => resized = true,
+            // Without waiting for room, because link may be waiting for this tab to take output.
+            Ok(slot) = to_link.reserve(), if resized => {
+                slot.send(TabToLink::Resize(tty.size()?));
+                resized = false;
+            }
             frame = from_link.recv() => match frame.context("limpet link is gone")? {
                 LinkToTab::Opened { .. } => bail!("second Opened"),
                 LinkToTab::Output(bytes) => window.output(&bytes).await?,
