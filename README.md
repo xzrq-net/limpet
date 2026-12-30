@@ -19,7 +19,10 @@ press Enter, and one renewal brings all of them back.
 Linux on both sides, with systemd. The server must be reachable over UDP at the
 address ssh connects to, so a host that needs `ProxyJump` will not work.
 
-**Server**, with this flake as the input `limpet`:
+As a flake input, `limpet` needs a nixpkgs with `libghostty-vt` 1.0 or later if
+you override the one it pins.
+
+**Server**, in NixOS:
 
 ```nix
 {
@@ -27,6 +30,7 @@ address ssh connects to, so a host that needs `ProxyJump` will not work.
   services.limpet-gate = {
     enable = true;
     user = "me"; # will linger, so that shells outlive the ssh login
+    # openFirewall = false; # if laptops only connect over a VPN that is let through
   };
 }
 ```
