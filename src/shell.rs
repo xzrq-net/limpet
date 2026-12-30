@@ -3,11 +3,12 @@
 use std::{
     collections::VecDeque,
     env,
+    ffi::OsStr,
     future::pending,
     io,
     os::{
         fd::OwnedFd,
-        unix::{fs::symlink, process::ExitStatusExt},
+        unix::{ffi::OsStrExt, fs::symlink, process::ExitStatusExt},
     },
     path::{Path, PathBuf},
     process::ExitStatus,
@@ -19,7 +20,7 @@ use rustix::{
     process::{ioctl_tiocsctty, setsid},
     pty::{OpenptFlags, grantpt, ioctl_tiocgptpeer, openpt, unlockpt},
     stdio::stdin,
-    termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize},
+    termios::{InputModes, OptionalActions, Winsize, tcgetattr, tcsetattr, tcsetwinsize, ttyname},
 };
 use tokio::{
     io::unix::AsyncFd,
@@ -277,9 +278,11 @@ fn spawn(path: &Path, start: Start, slave: &OwnedFd) -> Result<Child> {
     command.arg0(format!("-{name}")).current_dir(directory);
     // Start with what a login provides, without what systemd told gate about itself.
     command.env_clear();
-    for name in ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "XDG_RUNTIME_DIR"] {
+    for name in ["HOME", "USER", "LOGNAME", "SHELL", "PATH", "LANG", "XDG_RUNTIME_DIR", "SSH_CLIENT", "SSH_CONNECTION"]
+    {
         command.envs(env::var_os(name).map(|value| (name, value)));
     }
+    command.env("SSH_TTY", OsStr::from_bytes(ttyname(slave, Vec::new())?.to_bytes()));
     command.envs(start.env);
     command.stdin(slave.try_clone()?).stdout(slave.try_clone()?).stderr(slave.try_clone()?);
     // SAFETY: both are system calls and nothing else, which is what may run between fork and exec.

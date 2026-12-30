@@ -31,7 +31,7 @@ use tempfile::TempDir;
 
 const LIMPET: &str = env!("CARGO_BIN_EXE_limpet");
 /// For things that should happen soon. Much longer than any takes, unless it never happens.
-const PATIENCE: Duration = Duration::from_secs(60);
+const PATIENCE: Duration = Duration::from_secs(30);
 const PROMPT: &str = "ready> ";
 
 // ---- The network ----
@@ -241,7 +241,7 @@ impl Drop for World {
         self.stop_gate();
         for shell in self.shells() {
             // A frame of one byte: ToShell::Hangup.
-            _ = UnixStream::connect(shell).and_then(|mut s| s.write_all(&[1, 0, 0, 0, 4]));
+            _ = UnixStream::connect(shell).and_then(|mut s| s.write_all(&[1, 0, 0, 0, 0]));
         }
     }
 }
@@ -381,6 +381,7 @@ fn runs_commands_and_reports_exit_status() {
     assert!(window.all().starts_with("\x1b]2;box\x1b\\"));
     assert_eq!(window.run("echo $TERM"), "xterm-ghostty");
     assert_eq!(window.run("stty size | tr ' ' x"), "24x80");
+    assert_eq!(window.run("[ $SSH_TTY = $(tty) ] && set -- $SSH_CONNECTION && echo $#"), "4");
     assert!(!window.all().contains("Welcome"), "ssh's output stays out of the window");
     window.type_keys("echo last words; exit 7\r");
     assert_eq!(window.exit().code(), Some(7));
@@ -610,6 +611,18 @@ fn long_output_while_away_gives_a_seam() {
 }
 
 #[test]
+fn typing_into_a_new_tab_waits_for_its_shell() {
+    let mut world = World::new();
+    let _first = world.open("box");
+    world.stop_gate();
+    let mut window = world.launch("box", &world.path("home"));
+    window.expect("Connecting to box");
+    window.type_keys("echo early-$((40+1))\r");
+    world.start_gate(10_000);
+    window.expect("early-41");
+}
+
+#[test]
 fn starts_beside_another_tab() {
     let world = World::new();
     let mut a = world.open("box");
@@ -665,7 +678,7 @@ fn shell_ignores_an_attach_from_the_past() {
     let name = socket.file_name().unwrap().to_str().unwrap();
     let mut link = u64::from_str_radix(name.split_once('-').unwrap().0, 16).unwrap();
     // ToShell::Attach, with the link number as a varint.
-    let mut frame = vec![0];
+    let mut frame = vec![1];
     while link >= 0x80 {
         frame.push(link as u8 | 0x80);
         link >>= 7;

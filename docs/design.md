@@ -119,7 +119,7 @@ Input is numbered and acknowledged the same way once written to the pty. After a
 reconnect link resends what the pty has not had, so everything typed before the
 connection was known to be lost arrives exactly once.
 
-Once link knows it is offline, input is dropped, and a key press brings up the
+What is typed into a new tab waits for its shell. Otherwise, once link knows it is offline, input is dropped, and a key press brings up the
 cover to say so. Mouse movement and focus changes do not.
 
 ## The cover

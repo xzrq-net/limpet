@@ -111,9 +111,9 @@ async fn streams(shells: &Path, connection: &Connection) -> Result<()> {
     let attaches = async {
         loop {
             let (to_link, from_link) = connection.accept_bi().await?;
-            let (shells, latest) = (shells.to_owned(), latest.clone());
+            let (shells, latest, ssh) = (shells.to_owned(), latest.clone(), ssh_env(connection));
             tokio::spawn(async move {
-                if let Err(e) = attach(&shells, &latest, to_link, from_link).await {
+                if let Err(e) = attach(&shells, &latest, ssh, to_link, from_link).await {
                     eprintln!("{}: {e:#}", shells.display());
                 }
             });
@@ -140,10 +140,19 @@ async fn hang_up_closed(shells: &Path, tabs: &Tabs) -> Result<()> {
     Ok(())
 }
 
+/// What sshd would say about this connection. Login scripts, prompts and editors go by these to tell that they are remote.
+fn ssh_env(connection: &Connection) -> [(&'static str, String); 2] {
+    let laptop = connection.remote_address();
+    let (ip, port) = (laptop.ip().to_canonical(), laptop.port());
+    let server = connection.local_ip().map_or(ip, |ip| ip.to_canonical());
+    [("SSH_CLIENT", format!("{ip} {port} 22")), ("SSH_CONNECTION", format!("{ip} {port} {server} 22"))]
+}
+
 /// Joins a stream to the shell it names, starting that if need be, until either side ends.
 async fn attach(
     shells: &Path,
     latest: &Mutex<Option<Tabs>>,
+    ssh: [(&'static str, String); 2],
     mut to_link: SendStream,
     mut from_link: RecvStream,
 ) -> Result<()> {
@@ -153,7 +162,7 @@ async fn attach(
         return Ok(());
     }
     let path = shells.join(attach.id.to_string());
-    let Some(mut shell) = find_or_start(&path, &attach)? else {
+    let Some(mut shell) = find_or_start(&path, &attach, ssh)? else {
         return Ok(wire::send(&mut to_link, &FromShell::Exit(Exit::Lost)).await?);
     };
     wire::send(&mut shell, &ToShell::Attach(attach)).await?;
@@ -167,7 +176,7 @@ async fn attach(
 }
 
 /// Not async, so two attaches cannot both start the shell.
-fn find_or_start(path: &Path, attach: &Attach) -> Result<Option<UnixStream>> {
+fn find_or_start(path: &Path, attach: &Attach, ssh: [(&str, String); 2]) -> Result<Option<UnixStream>> {
     let found = connect(path)?;
     if found.is_some() || attach.start.is_none() {
         return Ok(found);
@@ -177,6 +186,7 @@ fn find_or_start(path: &Path, attach: &Attach) -> Result<Option<UnixStream>> {
     Command::new(std::env::current_exe()?)
         .arg("shell")
         .arg(path)
+        .envs(ssh)
         .stdin(OwnedFd::from(listener))
         .stdout(Stdio::null())
         .spawn()

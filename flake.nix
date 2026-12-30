@@ -16,6 +16,11 @@
       default = (pkgsFor system).callPackage ./nix/package.nix {};
     });
 
+    checks = forAllSystems (system: {
+      package = self.packages.${system}.default;
+      vm = (pkgsFor system).testers.runNixOSTest (import ./nix/vm-test.nix self);
+    });
+
     homeModules.default = import ./nix/home.nix self;
     nixosModules.default = import ./nix/nixos.nix self;
 

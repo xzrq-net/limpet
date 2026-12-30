@@ -487,7 +487,12 @@ impl Tab {
     async fn receive(&mut self, link: &Link, frame: TabToLink) -> Result<()> {
         match frame {
             TabToLink::Open { .. } => bail!("second Open"),
-            TabToLink::Input { bytes, .. } if self.shell.is_some() => self.input.bytes.extend(bytes),
+            // What is typed into a new tab waits for its shell, as it would in a local one.
+            TabToLink::Input { bytes, .. }
+                if self.shell.is_some() || (self.start.is_some() && self.cover == Some(Cover::Connecting)) =>
+            {
+                self.input.bytes.extend(bytes)
+            }
             TabToLink::Input { key, .. } => {
                 if key && self.cover.is_none() {
                     self.cover(Cover::Offline).await?;

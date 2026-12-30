@@ -166,14 +166,15 @@ pub struct Welcome;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum ToShell {
+    /// The tab is gone. Sent by gate, as the only frame of its connection. Keep this variant first, because gate also
+    /// sends it to shells started before it was upgraded.
+    Hangup,
     /// First frame.
     Attach(Attach),
     Input(#[serde(with = "serde_bytes")] Vec<u8>),
     /// The window has all output before this offset.
     OutputAck(u64),
     Resize(Size),
-    /// The tab is gone. Sent by gate, as the only frame of its connection.
-    Hangup,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
