@@ -15,6 +15,7 @@ in {
       services.limpet-gate = {
         enable = true;
         user = "alice";
+        openFirewall = true;
       };
       users.users.alice = {
         isNormalUser = true;

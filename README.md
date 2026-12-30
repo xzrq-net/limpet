@@ -30,7 +30,7 @@ you override the one it pins.
   services.limpet-gate = {
     enable = true;
     user = "me"; # will linger, so that shells outlive the ssh login
-    # openFirewall = false; # if laptops only connect over a VPN that is let through
+    # openFirewall = true; # unless laptops connect over Tailscale, which lets them through
   };
 }
 ```

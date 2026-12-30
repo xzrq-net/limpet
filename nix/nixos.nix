@@ -31,8 +31,8 @@ in {
     };
     openFirewall = lib.mkOption {
       type = lib.types.bool;
-      default = true;
-      description = "Whether to open the port in the firewall.";
+      default = false;
+      description = "Whether to open the port in the firewall. Not needed over a VPN whose traffic is let through anyway, such as Tailscale.";
     };
   };
 
