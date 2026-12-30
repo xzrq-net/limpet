@@ -14,13 +14,26 @@ press Enter, and one renewal brings all of them back.
 
 [docs/design.md](docs/design.md) explains how it works.
 
+This is a young personal project. The server side listens on the network and
+hands out shells, and its security has not been audited. The transport is QUIC
+with TLS 1.3, and only keys enrolled over ssh are let in.
+
 ## Setup
 
 Linux on both sides, with systemd. The server must be reachable over UDP at the
-address ssh connects to, so a host that needs `ProxyJump` will not work.
+address ssh connects to, so a host that needs `ProxyJump` will not work. Tested
+with ghostty 1.4.
 
-As a flake input, `limpet` needs a nixpkgs with `libghostty-vt` 1.0 or later if
-you override the one it pins.
+There are modules for NixOS and home-manager. Elsewhere, [nix/nixos.nix](nix/nixos.nix)
+and [nix/home.nix](nix/home.nix) show the two user services to write. The server
+also needs lingering enabled, ghostty's terminfo, and `limpet` on the `PATH` of
+ssh commands.
+
+```nix
+inputs.limpet.url = "github:xzrq-net/limpet";
+```
+
+If you make it follow your own nixpkgs, that needs `libghostty-vt` 1.0 or later.
 
 **Server**, in NixOS:
 
@@ -30,7 +43,7 @@ you override the one it pins.
   services.limpet-gate = {
     enable = true;
     user = "me"; # will linger, so that shells outlive the ssh login
-    # openFirewall = true; # unless laptops connect over Tailscale, which lets them through
+    openFirewall = true; # UDP 4404; not needed if laptops connect over Tailscale
   };
 }
 ```
@@ -45,8 +58,8 @@ you override the one it pins.
 ```
 
 **Shell integration.** ghostty injects this into local shells only. Without it,
-ghostty asks for confirmation whenever you close a tab. In the server's zsh
-configuration (home-manager's `programs.zsh.initContent`):
+ghostty asks for confirmation whenever you close a tab. For zsh, in the server's
+home-manager configuration (`programs.zsh.initContent`):
 
 ```nix
 ''
@@ -55,6 +68,8 @@ configuration (home-manager's `programs.zsh.initContent`):
   fi
 ''
 ```
+
+The same package has scripts for bash and fish.
 
 ## Good to know
 
@@ -70,5 +85,6 @@ configuration (home-manager's `programs.zsh.initContent`):
   apart by name.
 - **A laptop that never comes back** leaves its shells running until the server
   reboots. They are in `systemctl --user status limpet-gate`.
-- **When something will not connect**, `journalctl --user -u limpet-link` says
-  why.
+- **When something will not connect**, look at `journalctl --user -u limpet-link`
+  on the laptop. If ssh worked and the tab still says "Connecting", a firewall is
+  probably dropping UDP.

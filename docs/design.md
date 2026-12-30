@@ -47,13 +47,12 @@ indefinitely, and one that never returns leaves them until the server reboots.
 Laptops are told apart by host name, recorded in the ticket, so laptops sharing
 a server need different names. Tabs are numbered in the order they open, and the
 list says how far link had counted. gate spares anything newer, so a list that
-arrives late cannot end a shell started since.
+arrives late cannot end a shell started since. The list covers all hosts, so two
+ssh aliases for one server do not end each other's shells.
 
 A laptop has one ticket at a time. A restarted link has a new key, so its ticket
 replaces that of its predecessor, and gate checks the ticket before it starts or
-ends a shell. Whatever the old link still had on its way is refused. The list
-covers all hosts, so two
-ssh aliases for one server do not end each other's shells.
+ends a shell. Whatever the old link still had on its way is refused.
 
 A hangup does what closing a local terminal does: the pty closes and the shell
 gets SIGHUP. Processes that deliberately detach from that survive.
@@ -73,8 +72,8 @@ finds out which program link runs and becomes that, so the two always match.
 link and gate compare a hash of the message definitions when they connect; if it
 differs, tabs say so and link keeps trying.
 
-The server must have lingering enabled
-for the user, or logind removes all of this when the enrolling ssh logs out.
+The server must have lingering enabled for the user, or logind removes all of
+this when the enrolling ssh logs out.
 
 ## Tickets
 
