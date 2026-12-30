@@ -2,6 +2,7 @@
 
 mod enroll;
 mod gate;
+mod input;
 mod link;
 mod session;
 mod shell;

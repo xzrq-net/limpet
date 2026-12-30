@@ -17,9 +17,19 @@ use tokio::{
     sync::mpsc,
 };
 
-/// Names the version of `Tabs`, `Welcome`, `ToShell` and `FromShell`; change it when they change. It is the TLS
-/// application protocol, so link and gate either agree on it or do not connect.
-pub const PROTOCOL: &[u8] = b"limpet/1";
+/// The TLS application protocol, so link and gate either agree on it or do not connect. It is a hash of this file, which
+/// defines all that they exchange. The other pairs always run the same build: gate starts shells, and tab becomes the
+/// program that link runs. Only `ToShell::Hangup` crosses builds, when an upgraded gate ends older shells.
+pub const PROTOCOL: &[u8] = &fnv1a(include_bytes!("wire.rs")).to_be_bytes();
+
+const fn fnv1a(bytes: &[u8]) -> u64 {
+    let (mut hash, mut i) = (0xcbf29ce484222325, 0);
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i] as u64).wrapping_mul(0x100000001b3);
+        i += 1;
+    }
+    hash
+}
 
 /// Why gate closed a connection: its key has no live ticket.
 pub const EXPIRED: u32 = 1;
@@ -34,7 +44,7 @@ const QUEUE: usize = 4;
 /// Names a tab and its shell. Chosen by link.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Id {
-    /// Random, one per run of link.
+    /// When link started, in nanoseconds, so that a later run has a larger number.
     pub link: u64,
     /// Counts the tabs of that run, across all hosts, and is never reused.
     pub tab: u64,
@@ -83,12 +93,7 @@ pub enum TabToLink {
         size: Size,
         start: Start,
     },
-    Input {
-        #[serde(with = "serde_bytes")]
-        bytes: Vec<u8>,
-        /// A key was pressed or text pasted. Otherwise this is only the terminal reporting mouse movement and such.
-        key: bool,
-    },
+    Input(#[serde(with = "serde_bytes")] Vec<u8>),
     Resize(Size),
     /// Enter was pressed on a cover that offers renewal.
     Renew,
@@ -128,7 +133,10 @@ pub enum Overlay {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cover {
+    /// A new tab. What is typed waits for its shell.
     Connecting,
+    /// After any other cover.
+    Reconnecting,
     /// No live ticket; Enter renews.
     Expired,
     /// Another tab is renewing.
@@ -166,9 +174,10 @@ pub struct Tabs {
 }
 
 impl Tabs {
-    /// Whether a tab is known to be gone. One numbered `next` or later is newer than the list, which may be delayed.
+    /// Whether a tab is known to be gone. The list may be delayed, so it says nothing about newer tabs: those of a later
+    /// run of link, or numbered `next` or more.
     pub fn exclude(&self, id: &Id) -> bool {
-        id.link != self.link || (id.tab < self.next && !self.open.contains(&id.tab))
+        id.link < self.link || (id.link == self.link && id.tab < self.next && !self.open.contains(&id.tab))
     }
 }
 

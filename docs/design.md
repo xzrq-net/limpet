@@ -46,8 +46,9 @@ indefinitely, and one that never returns leaves them until the server reboots.
 
 Laptops are told apart by host name, recorded in the ticket, so laptops sharing
 a server need different names. Tabs are numbered in the order they open, and the
-list says how far link had counted. gate spares anything newer, so a list that
-arrives late cannot end a shell started since. The list covers all hosts, so two
+list says how far link had counted. Each run of link is numbered by its start
+time. gate spares anything newer, so a list that arrives late cannot end a shell
+started since, by this link or its successor. The list covers all hosts, so two
 ssh aliases for one server do not end each other's shells.
 
 A hangup does what closing a local terminal does: the pty closes and the shell
@@ -55,13 +56,20 @@ gets SIGHUP. Processes that deliberately detach from that survive.
 
 When the shell's program exits, shell keeps the final output and exit status
 until link has them. The tab then exits with that status. If a shell is gone
-without having said why, as after a server reboot, the tab says so and waits for a
-key, so that the window's contents are not lost with it.
+without having said why, as after a server reboot, the tab says so and waits for
+a key, so that the window's contents are not lost with it.
 
 Restarting link ends every tab, so its unit must not be restarted by a
 configuration switch. Restarting gate is an ordinary disconnect: its key and
 the tickets are files in `$XDG_RUNTIME_DIR`, its port is fixed, and it finds
-running shells by their sockets there. The server must have lingering enabled
+running shells by their sockets there.
+
+After an upgrade the old link therefore keeps running for a while. A new tab
+finds out which program link runs and becomes that, so the two always match.
+link and gate compare a hash of the message definitions when they connect; if it
+differs, tabs say so and link keeps trying.
+
+The server must have lingering enabled
 for the user, or logind removes all of this when the enrolling ssh logs out.
 
 ## Tickets
@@ -124,11 +132,15 @@ point at which an outage becomes too long for this, so limpet does not pick one.
 
 Two things are not kept:
 
-- What was typed while offline and never sent, once a cover other than
-  "connecting" goes up, as when the ticket turns out to have expired. By then
-  much may have changed, and keys typed at a cover are not encoded the way the
-  program asked for.
-- Mouse movement and focus changes while offline.
+- What was typed while offline, if the ticket turns out to have expired or the
+  host to run another version. By then much may have changed. What was typed
+  before the outage is still delivered.
+- Mouse and focus reports while offline. Answers to terminal queries are kept,
+  because a program may be waiting for one.
+
+Keys pressed at a cover never reach the program, since they are not encoded the
+way it asked for. The exception is a new tab, whose program has not asked for
+anything yet.
 
 After a second offline, every tab of that host shows a red bar along its top. It
 is a progress report (OSC 9;4), which ghostty draws over the terminal. Screen,
@@ -143,8 +155,8 @@ alternate screen and draws there. The cover appears
 
 - in every tab when the ticket has expired: "press Enter to renew"
 - in every tab when the host runs a version of limpet with another protocol
-- in a new tab while its first connection is being made, and in any covered tab
-  until its shell answers
+- in a new tab while its first connection is being made: "connecting"
+- in any other covered tab until its shell answers: "reconnecting"
 
 ghostty saves and restores its own cursor and primary screen around this, even
 if the window is resized meanwhile. tab only ever *enters* the cover. The way
@@ -152,6 +164,10 @@ back comes from shell, because only it knows what the program was doing:
 
 - program on the primary screen: restore modes, leave the alternate screen
 - program on the alternate screen: redraw that screen from shell's copy
+
+ghostty forgets one thing when it restores a cursor: that the last line was
+exactly full and the next character belongs on a new one. If the window was also
+made narrower under the cover, that character overwrites the last one.
 
 link delivers these bytes only once it has all of them, so a connection lost
 midway leaves the cover up. The same holds for a seam. Then any half-received
@@ -192,12 +208,17 @@ an attach.
 
 The resume logic is a pure state machine (`session.rs`) with a second libghostty
 terminal standing in for the window. For any output cut anywhere, a window that
-reconnects matches one that was never interrupted. Across a seam, no row the window had is lost and its screen matches
-shell's.
+reconnects matches one that was never interrupted. Across a seam, no row the
+window had is lost and its screen matches shell's.
 
 A window resized while away applies the new size before the output it missed,
 like any terminal resized with output still in flight. Programs lay themselves
 out again when the new size reaches them.
 
+What becomes of typed input is a second pure state machine (`input.rs`), tested
+against a model that remembers when each key was pressed.
+
 End-to-end tests run the real binary as laptop and server in separate runtime
-directories, with a stand-in `ssh` and a UDP relay that can drop traffic.
+directories, with a stand-in `ssh` and a UDP relay that can drop or delay
+traffic. One of them opens and closes tabs and replaces link at random, and
+checks that shells live exactly as long as their tabs.

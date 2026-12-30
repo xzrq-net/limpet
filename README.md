@@ -57,8 +57,10 @@ configuration (home-manager's `programs.zsh.initContent`):
 - **A red bar along the top** means that the host is out of reach. Keep typing if
   you like: it is all delivered on reconnect, unless the ticket expires first.
 - **Upgrading.** Restarting `limpet-link` closes every tab, so a configuration
-  switch leaves the old one running. Restart it when it suits you:
-  `systemctl --user restart limpet-link`. `limpet-gate` can restart at any time.
+  switch leaves the old one running, and new tabs match it. Restart it when it
+  suits you: `systemctl --user restart limpet-link`. `limpet-gate` can restart at
+  any time. If tabs say that the host runs a different version, upgrade both
+  sides and restart `limpet-link`.
 - **Laptops need different host names**, or set `services.limpet-link.laptop`.
   The server ends shells that a laptop no longer has open, and tells laptops
   apart by name.

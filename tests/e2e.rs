@@ -15,7 +15,7 @@ use std::{
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     thread,
     time::{Duration, Instant},
@@ -30,9 +30,9 @@ use rustix::{
 use tempfile::TempDir;
 
 const LIMPET: &str = env!("CARGO_BIN_EXE_limpet");
-/// For things that should happen soon. Much longer than any takes, unless it never happens.
 const SHOW_BAR: &str = "\x1b]9;4;2\x1b\\";
 const HIDE_BAR: &str = "\x1b]9;4;0\x1b\\";
+/// For things that should happen soon. Much longer than any takes, unless it never happens.
 const PATIENCE: Duration = Duration::from_secs(30);
 const PROMPT: &str = "ready> ";
 
@@ -42,6 +42,20 @@ const PROMPT: &str = "ready> ";
 struct Relay {
     port: u16,
     cut: Arc<AtomicBool>,
+    /// Milliseconds that a packet takes.
+    lag: Arc<AtomicU64>,
+}
+
+fn after(lag: &AtomicU64, packet: &[u8], send: impl Fn(&[u8]) + Send + 'static) {
+    let lag = lag.load(Relaxed);
+    if lag == 0 {
+        return send(packet);
+    }
+    let packet = packet.to_vec();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(lag));
+        send(&packet);
+    });
 }
 
 impl Relay {
@@ -49,7 +63,8 @@ impl Relay {
         let front = Arc::new(UdpSocket::bind("127.0.0.2:0").unwrap());
         let port = front.local_addr().unwrap().port();
         let cut = Arc::new(AtomicBool::new(false));
-        let relay = Self { port, cut: cut.clone() };
+        let lag = Arc::new(AtomicU64::new(0));
+        let relay = Self { port, cut: cut.clone(), lag: lag.clone() };
         thread::spawn(move || {
             let mut laptops: HashMap<SocketAddr, Arc<UdpSocket>> = HashMap::new();
             let mut buf = [0; 65536];
@@ -58,7 +73,7 @@ impl Relay {
                 let back = laptops.entry(laptop).or_insert_with(|| {
                     let back = Arc::new(UdpSocket::bind("127.0.0.3:0").unwrap());
                     back.connect(("127.0.0.1", port)).unwrap();
-                    let (from, to, cut) = (back.clone(), front.clone(), cut.clone());
+                    let (from, to, cut, lag) = (back.clone(), front.clone(), cut.clone(), lag.clone());
                     thread::spawn(move || {
                         let mut buf = [0; 65536];
                         loop {
@@ -66,14 +81,16 @@ impl Relay {
                             if let Ok(n) = from.recv(&mut buf)
                                 && !cut.load(Relaxed)
                             {
-                                _ = to.send_to(&buf[..n], laptop);
+                                let to = to.clone();
+                                after(&lag, &buf[..n], move |packet| _ = to.send_to(packet, laptop));
                             }
                         }
                     });
                     back
                 });
                 if !cut.load(Relaxed) {
-                    _ = back.send(&buf[..n]);
+                    let back = back.clone();
+                    after(&lag, &buf[..n], move |packet| _ = back.send(packet));
                 }
             }
         });
@@ -352,6 +369,12 @@ impl Drop for Window {
 struct Process(i32);
 
 impl Process {
+    fn parent(&self) -> Pid {
+        let stat = fs::read_to_string(format!("/proc/{}/stat", self.0)).unwrap();
+        let (_, stat) = stat.rsplit_once(") ").unwrap();
+        Pid::from_raw(stat.split(' ').nth(1).unwrap().parse().unwrap()).unwrap()
+    }
+
     fn alive(&self) -> bool {
         // A zombie waits for a parent that may not be there in a container.
         fs::read_to_string(format!("/proc/{}/stat", self.0)).is_ok_and(|s| !s.contains(") Z "))
@@ -701,6 +724,144 @@ fn an_expired_ticket_drops_what_was_typed_offline() {
     window.expect("\x1b[?1049l");
     assert_eq!(window.run("echo $$"), shell.0.to_string());
     assert!(!window.all().contains("away-44"));
+}
+
+#[test]
+fn an_expired_ticket_keeps_what_was_typed_online() {
+    let mut world = World::with_tickets_for(4);
+    let mut window = world.open("box");
+    window.type_keys("stty raw -echo; echo rea''dy; sleep 5; head -c 3000000 | wc -c; stty sane\r");
+    window.expect("ready");
+    // More than link sends ahead of a program that does not read.
+    window.type_keys(&"x".repeat(3_000_000));
+    window.expect("Press Enter to renew");
+    world.stop_gate();
+    world.start_gate(10_000);
+    window.type_keys("\r");
+    window.expect("3000000");
+    window.expect(PROMPT);
+    window.run("true");
+}
+
+#[test]
+fn an_expired_ticket_drops_what_was_typed_into_a_new_tab() {
+    let mut world = World::with_tickets_for(4);
+    let _first = world.open("box");
+    world.go_offline();
+    let mut window = world.launch("box", &world.path("home"));
+    window.expect("Connecting to box");
+    window.type_keys("echo offline-$((40+4))\r");
+    thread::sleep(Duration::from_secs(4));
+    world.stop_gate();
+    world.start_gate(10_000);
+    world.go_online();
+    // This tab renews the ticket, or the other one's prompt is up.
+    window.expect(PROMPT);
+    window.run("true");
+    assert!(!window.all().contains("offline-44"));
+}
+
+#[test]
+fn keys_pressed_at_a_cover_do_not_reach_the_shell() {
+    let mut world = World::with_tickets_for(3);
+    let mut window = world.open("box");
+    let shell = window.pid().parent();
+    window.expect("Press Enter to renew");
+    world.stop_gate();
+    world.start_gate(10_000);
+    kill_process(shell, Signal::STOP).unwrap();
+    window.type_keys("\r");
+    window.expect("Reconnecting to box");
+    eventually("link to reconnect", || world.log("link").matches("connected to").count() == 2);
+    thread::sleep(Duration::from_millis(200));
+    window.type_keys("echo covered-$((40+4))\r");
+    thread::sleep(Duration::from_millis(200));
+    kill_process(shell, Signal::CONT).unwrap();
+    window.expect("\x1b[?1049l");
+    window.run("true");
+    assert!(!window.all().contains("covered-44"));
+}
+
+#[test]
+fn new_tabs_run_the_version_that_link_runs() {
+    let mut world = World::new();
+    let old = world.path("bin/old-limpet");
+    fs::copy(LIMPET, &old).unwrap();
+    world.stop_link();
+    let ready = world.path("laptop/limpet/link.sock");
+    fs::remove_file(&ready).unwrap();
+    let mut link = world.limpet("laptop");
+    let link = Command::new(&old)
+        .args(["link", "--laptop", "laptop"])
+        .envs(link.env("LIMPET", "").get_envs().filter_map(|(name, value)| Some((name, value?))))
+        .stderr(File::create(world.path("link")).unwrap())
+        .spawn();
+    world.link = Some(link.unwrap());
+    eventually("link to start", || ready.exists());
+    let mut window = world.open("box");
+    window.run("true");
+    assert_eq!(fs::read_link(format!("/proc/{}/exe", window.tab.id())).unwrap(), old);
+}
+
+/// Replaces link, then opens and closes tabs at random, on a network slow enough for these to overtake each other.
+/// `SEED` picks other histories than the usual ones.
+#[test]
+fn shells_live_exactly_as_long_as_their_tabs() {
+    let run = |seed: u64| {
+        let mut random = seed;
+        let mut below = |n: usize| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (random >> 33) as usize % n
+        };
+        let mut world = World::new();
+        let (first, _second) = (world.open("box"), world.open("box"));
+        for mut old in [first, world.open("box")] {
+            // The list without this tab is on its way when link goes and its successor opens a tab.
+            world.relay.lag.store([100, 300, 600][below(3)], Relaxed);
+            old.close();
+            thread::sleep(Duration::from_millis(5));
+            world.stop_link();
+            world.relay.lag.store(0, Relaxed);
+            world.start_link();
+            let mut window = world.open("box");
+            let shell = window.pid();
+            thread::sleep(Duration::from_millis(700));
+            assert!(shell.alive(), "seed {seed}: a list from an earlier link ended this shell");
+        }
+
+        let mut windows = Vec::new();
+        let mut story = Vec::new();
+        for _ in 0..40 {
+            let lag = [0, 50, 150, 400][below(4)];
+            world.relay.lag.store(lag, Relaxed);
+            if windows.is_empty() || below(5) < 2 {
+                story.push(format!("open at {lag} ms"));
+                windows.push(world.launch("box", &world.path("home")));
+            } else {
+                story.push(format!("close at {lag} ms"));
+                windows.swap_remove(below(windows.len())).close();
+                if windows.is_empty() && below(2) == 0 {
+                    eventually("all shells to go", || world.shells().is_empty());
+                }
+            }
+            thread::sleep(Duration::from_millis([0, 20, 150, 500][below(4)]));
+        }
+        for window in &mut windows {
+            window.expect(PROMPT);
+            window.run("true");
+        }
+        for mut window in windows {
+            window.close();
+        }
+        println!("seed {seed}: {story:?}");
+        eventually("all shells to go", || world.shells().is_empty());
+    };
+    let first = env::var("SEED").map_or(0, |seed| seed.parse().unwrap());
+    thread::scope(|scope| {
+        for seed in first..first + 12 {
+            scope.spawn(move || run(seed));
+        }
+    });
 }
 
 #[test]

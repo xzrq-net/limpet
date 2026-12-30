@@ -1,18 +1,17 @@
 //! The laptop's service: one connection per host, and for each tab how far its window and its input have got.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     fs,
     future::pending,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use aws_lc_rs::rand;
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig, TransportErrorCode};
 use tokio::{
     net::{UnixListener, UnixStream},
@@ -24,6 +23,7 @@ use tokio::{
 };
 
 use crate::{
+    input::Input,
     runtime_dir,
     ticket::check_laptop,
     tls::{self, WRONG_KEY, WRONG_PROTOCOL},
@@ -123,9 +123,8 @@ pub async fn run(laptop: Option<String>) -> Result<()> {
     _ = fs::remove_dir_all(tabs_dir(&dir));
     let listener = UnixListener::bind(&socket).with_context(|| format!("listen on {}", socket.display()))?;
 
-    let random = rand::generate(&rand::SystemRandom::new()).ok().context("random number")?;
     let link = Arc::new(Link {
-        id: u64::from_ne_bytes(random.expose()),
+        id: SystemTime::UNIX_EPOCH.elapsed()?.as_nanos() as u64,
         laptop,
         key: tls::Key::new(&tls::generate()?)?,
         dir,
@@ -270,14 +269,17 @@ async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
         let (mut to_gate, mut from_gate) = connection.open_bi().await?;
         let mut online = false;
         loop {
-            let (list, needed) = {
+            let list = {
                 let tabs = tabs.borrow_and_update();
-                let list = Tabs { link: link.id, open: tabs.open.keys().copied().collect(), next: tabs.next };
-                (list, tabs.any_on(host))
+                Tabs { link: link.id, open: tabs.open.keys().copied().collect(), next: tabs.next }
             };
             wire::send(&mut to_gate, &list).await?;
             wire::recv::<Welcome>(&mut from_gate).await?.context("gate closed its first stream")?;
-            if !needed {
+            // Tabs may have come and gone during the round trip.
+            if tabs.has_changed()? {
+                continue;
+            }
+            if !tabs.borrow().any_on(host) {
                 return Ok(());
             }
             if !online {
@@ -377,15 +379,6 @@ struct Tab {
     retry: Instant,
 }
 
-/// Input the pty may not have had.
-#[derive(Default)]
-struct Input {
-    start: u64,
-    bytes: VecDeque<u8>,
-    /// The end of what any shell stream was given.
-    sent: u64,
-}
-
 /// The stream to a tab's shell.
 struct Shell {
     to: mpsc::Sender<ToShell>,
@@ -402,7 +395,9 @@ struct Shell {
 async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
     let (from_tab, to_tab) = stream.into_split();
     let (mut from_tab, to_tab) = (wire::reader(from_tab), wire::writer(to_tab));
-    let Some(TabToLink::Open { host, size, start }) = from_tab.recv().await else { bail!("expected Open") };
+    // Without a word, it was one that starts over as the program that link runs.
+    let Some(frame) = from_tab.recv().await else { return Ok(()) };
+    let TabToLink::Open { host, size, start } = frame else { bail!("expected Open") };
     check_host(&host)?;
     let registration = Registration::new(link.clone(), &host)?;
     let id = registration.id.clone();
@@ -517,9 +512,13 @@ impl Tab {
                 self.cover(Cover::Renewing).await
             }
             State::Mismatch => self.cover(Cover::Mismatch).await,
-            State::Offline if self.start.is_some() || self.cover.is_some() => self.cover(Cover::Connecting).await,
             State::Offline => {
-                if !self.bar {
+                self.input.went_offline();
+                if self.start.is_some() {
+                    self.cover(Cover::Connecting).await?;
+                } else if self.cover.is_some() {
+                    self.cover(Cover::Reconnecting).await?;
+                } else if !self.bar {
                     self.bar_at.get_or_insert(Instant::now() + PATIENCE);
                 }
                 Ok(())
@@ -536,9 +535,8 @@ impl Tab {
 
     async fn cover(&mut self, cover: Cover) -> Result<()> {
         (self.bar_at, self.bar) = (None, false);
-        if cover != Cover::Connecting {
-            // Much may have changed by the time that there is a shell again.
-            self.input.drop_unsent();
+        if !matches!(cover, Cover::Connecting | Cover::Reconnecting) {
+            self.input.drop_offline();
         }
         if self.cover.as_ref() != Some(&cover) {
             self.cover = Some(cover.clone());
@@ -562,6 +560,7 @@ impl Tab {
             // The tab is busy with ssh and takes nothing else, so leave nothing that could send to it.
             self.shell = None;
             self.cover = Some(Cover::Renewing);
+            self.input.drop_offline();
             let (laptop, public_key) = (link.laptop.clone(), link.key.public.clone());
             self.to_tab.send(LinkToTab::Enroll { laptop, public_key }).await?;
         }
@@ -571,20 +570,10 @@ impl Tab {
     async fn receive(&mut self, link: &Link, frame: TabToLink) -> Result<()> {
         match frame {
             TabToLink::Open { .. } => bail!("second Open"),
-            TabToLink::Input { bytes, key } => {
-                let keep = match &self.cover {
-                    _ if self.shell.is_some() => true,
-                    // The mouse has moved on by the time that there is a shell again.
-                    None => key,
-                    // A new tab.
-                    Some(Cover::Connecting) => self.start.is_some(),
-                    // Under a cover, keys are not encoded the way the program asked for.
-                    Some(_) => false,
-                };
-                if keep {
-                    self.input.bytes.extend(bytes);
-                }
-            }
+            // Under any other cover, keys are not encoded the way the program asked for. The tab sends none then, but may
+            // not have seen this cover yet.
+            TabToLink::Input(bytes) if matches!(self.cover, None | Some(Cover::Connecting)) => self.input.typed(&bytes),
+            TabToLink::Input(_) => {}
             TabToLink::Resize(size) => self.size = size,
             TabToLink::Renew => self.enroll(link).await?,
             TabToLink::Enrolled(result) => {
@@ -645,6 +634,7 @@ impl Tab {
                 self.start = None;
                 self.eager = false;
                 self.input.acknowledge(input)?;
+                self.input.went_online();
                 shell.input = Some(input);
             }
             FromShell::Restore(bytes) => shell.restore.extend(bytes),
@@ -671,10 +661,7 @@ impl Tab {
     }
 
     fn unsent_input(&self, sent: u64) -> &[u8] {
-        let sent = (sent - self.input.start) as usize;
-        let (a, b) = self.input.bytes.as_slices();
-        let unsent = if sent < a.len() { &a[sent..] } else { &b[sent - a.len()..] };
-        &unsent[..unsent.len().min(CHUNK).min(INPUT_IN_FLIGHT.saturating_sub(sent))]
+        self.input.unsent(sent, CHUNK, INPUT_IN_FLIGHT)
     }
 
     fn has_news(&self) -> bool {
@@ -698,24 +685,10 @@ impl Tab {
         } else {
             let bytes = self.unsent_input(sent).to_vec();
             shell.input = Some(sent + bytes.len() as u64);
-            self.input.sent = self.input.sent.max(sent + bytes.len() as u64);
             ToShell::Input(bytes)
         };
         self.shell = Some(shell);
         Ok(frame)
-    }
-}
-
-impl Input {
-    fn drop_unsent(&mut self) {
-        self.bytes.truncate(self.sent.saturating_sub(self.start) as usize);
-    }
-
-    fn acknowledge(&mut self, input: u64) -> Result<()> {
-        let count = input.checked_sub(self.start).filter(|&n| n <= self.bytes.len() as u64);
-        self.bytes.drain(..count.context("invalid input acknowledgement")? as usize);
-        self.start = input;
-        Ok(())
     }
 }
 

@@ -46,14 +46,16 @@ impl Ticket {
         check_laptop(&laptop)?;
         let tickets = dir.join(TICKETS);
         fs::create_dir_all(&tickets)?;
+        let new = tickets.join(key);
         for old in fs::read_dir(&tickets)? {
             let old = old?.path();
-            if read::<Ticket>(&old).is_ok_and(|t| t.remaining().is_none()) {
+            // Another tab may be renewing the same one through another name for this server.
+            if old != new && read::<Ticket>(&old).is_ok_and(|t| t.remaining().is_none()) {
                 // Another enrollment may have been faster.
                 _ = fs::remove_file(old);
             }
         }
-        write(&tickets.join(key), &Ticket { laptop, expires: now() + seconds })
+        write(&new, &Ticket { laptop, expires: now() + seconds })
     }
 
     /// The ticket for a key, unless it has expired.

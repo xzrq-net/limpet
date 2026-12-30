@@ -2,7 +2,18 @@
 //!
 //! SIGHUP keeps its default effect. ghostty waits for this process when it closes a window, so it has to go at once.
 
-use std::{env, future::pending, io, os::fd::OwnedFd, path::Path, process::Stdio, time::Duration};
+use std::{
+    env, fs,
+    future::pending,
+    io,
+    os::{
+        fd::OwnedFd,
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use rustix::{
@@ -16,7 +27,7 @@ use tokio::{
     select,
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
-    time::interval,
+    time::{MissedTickBehavior, interval},
 };
 
 use crate::{
@@ -36,6 +47,9 @@ pub async fn run(host: &str) -> Result<i32> {
     let Ok(link) = UnixStream::connect(socket(&dir)).await else {
         bail!("limpet link is not running on this machine (systemctl --user start limpet-link)");
     };
+    if let Some(pid) = link.peer_cred()?.pid() {
+        become_same_program(&format!("/proc/{pid}/exe"))?;
+    }
     let (from_link, to_link) = link.into_split();
     let (mut from_link, to_link) = (wire::reader(from_link), wire::writer(to_link));
 
@@ -46,6 +60,7 @@ pub async fn run(host: &str) -> Result<i32> {
     let mut window = Window { tty: &tty, host, cover: None, bar: false, held: Vec::new() };
     // Each report moves the bar, and ghostty removes it after some time without one.
     let mut bar = interval(Duration::from_secs(1));
+    bar.set_missed_tick_behavior(MissedTickBehavior::Delay);
     window.tty.write(format!("\x1b]2;{host}\x1b\\").as_bytes()).await?;
 
     let env = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
@@ -108,6 +123,15 @@ pub async fn run(host: &str) -> Result<i32> {
     }
 }
 
+/// An upgrade leaves link running, because restarting it would close its tabs. New tabs have to speak its version.
+fn become_same_program(link: &str) -> Result<()> {
+    let identity = |path| fs::metadata(path).map(|file| (file.dev(), file.ino()));
+    if identity(link)? != identity("/proc/self/exe")? {
+        return Err(std::process::Command::new(link).args(env::args_os().skip(1)).exec()).context("run link's version");
+    }
+    Ok(())
+}
+
 /// The tab this process was started beside, if ghostty started it in the directory of one.
 fn neighbour(dir: &Path) -> Option<Id> {
     let here = env::current_dir().ok()?;
@@ -153,7 +177,8 @@ impl Window<'_> {
         if let Some(Cover::Expired | Cover::Failed(_)) = self.cover {
             return bytes.contains(&b'\r').then_some(TabToLink::Renew);
         }
-        Some(TabToLink::Input { bytes: bytes.into(), key: has_key(bytes) })
+        // Under any other cover, keys are not encoded the way the program asked for.
+        matches!(self.cover, None | Some(Cover::Connecting)).then(|| TabToLink::Input(bytes.into()))
     }
 
     async fn cover(&mut self, cover: Cover) -> io::Result<()> {
@@ -166,6 +191,7 @@ impl Window<'_> {
         let clear = "\x1b[2J\x1b[H";
         let text = match &cover {
             Cover::Connecting => format!("{clear}Connecting to {host}...\r\n"),
+            Cover::Reconnecting => format!("{clear}Reconnecting to {host}...\r\n"),
             Cover::Expired => format!("{clear}The ticket for {host} has expired. Press Enter to renew it.\r\n"),
             Cover::Renewing => format!("{clear}Another tab is renewing the ticket for {host}.\r\n"),
             // What ssh had to say is still there.
