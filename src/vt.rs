@@ -136,7 +136,7 @@ impl Terminal {
         Ok(copy)
     }
 
-    fn continuation(&self) -> Result<Vec<u8>> {
+    pub fn continuation(&self) -> Result<Vec<u8>> {
         // SAFETY: live terminal with tracking enabled, default allocator and valid out parameters.
         unsafe { allocated(|p, n| ghostty_terminal_continuation_alloc(self.raw, null(), p, n)) }
     }

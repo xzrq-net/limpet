@@ -2,7 +2,7 @@
 //!
 //! SIGHUP keeps its default effect. ghostty waits for this process when it closes a window, so it has to go at once.
 
-use std::{env, future::pending, io, os::fd::OwnedFd, path::Path, process::Stdio};
+use std::{env, future::pending, io, os::fd::OwnedFd, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use rustix::{
@@ -16,13 +16,14 @@ use tokio::{
     select,
     signal::unix::{Signal, SignalKind, signal},
     sync::mpsc,
+    time::interval,
 };
 
 use crate::{
     async_fd, enroll,
     link::{check_host, socket, tabs_dir},
     runtime_dir,
-    session::ENTER_COVER,
+    session::{ENTER_COVER, SHOW_BAR},
     wire::{self, CHUNK, Cover, Enrollment, Exit, Id, LinkToTab, Size, Start, TabToLink},
 };
 
@@ -42,7 +43,9 @@ pub async fn run(host: &str) -> Result<i32> {
     // Before asking for the size, because window managers often resize a new window at once.
     let mut resizes = signal(SignalKind::window_change())?;
     let mut resized = false;
-    let mut window = Window { tty: &tty, host, cover: None, held: Vec::new() };
+    let mut window = Window { tty: &tty, host, cover: None, bar: false, held: Vec::new() };
+    // Each report moves the bar, and ghostty removes it after some time without one.
+    let mut bar = interval(Duration::from_secs(1));
     window.tty.write(format!("\x1b]2;{host}\x1b\\").as_bytes()).await?;
 
     let env = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION"];
@@ -71,11 +74,17 @@ pub async fn run(host: &str) -> Result<i32> {
                 slot.send(TabToLink::Resize(tty.size()?));
                 resized = false;
             }
+            _ = bar.tick(), if window.bar => window.tty.write(SHOW_BAR).await?,
             frame = from_link.recv() => match frame.context("limpet link is gone")? {
                 LinkToTab::Opened { .. } => bail!("second Opened"),
                 LinkToTab::Output(bytes) => window.output(&bytes).await?,
                 LinkToTab::Redraw => {
                     window.cover = None;
+                    window.bar = false;
+                    window.held.clear();
+                }
+                LinkToTab::Offline => {
+                    window.bar = true;
                     window.held.clear();
                 }
                 LinkToTab::Cover(cover) => window.cover(cover).await?,
@@ -124,6 +133,8 @@ struct Window<'a> {
     tty: &'a Tty,
     host: &'a str,
     cover: Option<Cover>,
+    /// Shows that the host is out of reach, leaving the terminal as it is.
+    bar: bool,
     /// The start of a character whose end has not arrived. ghostty never sees it, so shell can restart the output
     /// from any byte.
     held: Vec<u8>,
@@ -150,11 +161,11 @@ impl Window<'_> {
             self.held.clear();
             self.tty.write(ENTER_COVER).await?;
         }
+        self.bar = false;
         let host = self.host;
         let clear = "\x1b[2J\x1b[H";
         let text = match &cover {
             Cover::Connecting => format!("{clear}Connecting to {host}...\r\n"),
-            Cover::Offline => format!("{clear}Reconnecting to {host}...\r\n"),
             Cover::Expired => format!("{clear}The ticket for {host} has expired. Press Enter to renew it.\r\n"),
             Cover::Renewing => format!("{clear}Another tab is renewing the ticket for {host}.\r\n"),
             // What ssh had to say is still there.

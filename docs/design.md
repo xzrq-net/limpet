@@ -118,13 +118,23 @@ waits for the reconnect; a query lost to a seam is never answered.
 ## Input
 
 Input is numbered and acknowledged the same way once written to the pty. After a
-reconnect link resends what the pty has not had, so everything typed before the
-connection was known to be lost arrives exactly once.
+reconnect link resends what the pty has not had, so everything typed arrives
+exactly once and in order, however long the connection was gone. There is no
+point at which an outage becomes too long for this, so limpet does not pick one.
 
-What is typed into a new tab waits for its shell. In an established tab, once
-link knows it is offline, it holds keys for a second, since most reconnects are
-that quick. After that it drops them and brings up the cover to say so. Mouse
-movement and focus changes do not bring up the cover.
+Two things are not kept:
+
+- What was typed while offline and never sent, once a cover other than
+  "connecting" goes up, as when the ticket turns out to have expired. By then
+  much may have changed, and keys typed at a cover are not encoded the way the
+  program asked for.
+- Mouse movement and focus changes while offline.
+
+After a second offline, every tab of that host shows a red bar along its top. It
+is a progress report (OSC 9;4), which ghostty draws over the terminal. Screen,
+cursor and keyboard modes stay as the program left them, so that a paste is
+still marked as one. The bar can cut an escape sequence short, so shell starts
+by replaying the unfinished part, as it does after a cover.
 
 ## The cover
 
@@ -133,8 +143,8 @@ alternate screen and draws there. The cover appears
 
 - in every tab when the ticket has expired: "press Enter to renew"
 - in every tab when the host runs a version of limpet with another protocol
-- in a tab whose key is pressed while offline: "reconnecting"
-- in a new tab while its first connection is being made
+- in a new tab while its first connection is being made, and in any covered tab
+  until its shell answers
 
 ghostty saves and restores its own cursor and primary screen around this, even
 if the window is resized meanwhile. tab only ever *enters* the cover. The way
@@ -144,9 +154,10 @@ back comes from shell, because only it knows what the program was doing:
 - program on the alternate screen: redraw that screen from shell's copy
 
 link delivers these bytes only once it has all of them, so a connection lost
-midway leaves the cover up. The same holds for a seam. Then any half-received escape sequence is replayed and output continues. To keep
-the byte count honest, tab never writes a partial UTF-8 character: it holds the
-fragment, and drops it when it covers the window because shell will resend it.
+midway leaves the cover up. The same holds for a seam. Then any half-received
+escape sequence is replayed and output continues. To keep the byte count honest,
+tab never writes a partial UTF-8 character: it holds the fragment, and drops it
+when it draws a cover or the bar because shell will resend it.
 
 ## Same directory
 
@@ -180,8 +191,8 @@ an attach.
 ## How it is tested
 
 The resume logic is a pure state machine (`session.rs`) with a second libghostty
-terminal standing in for the window. For any output cut anywhere, a window that reconnects matches one that was never
-interrupted. Across a seam, no row the window had is lost and its screen matches
+terminal standing in for the window. For any output cut anywhere, a window that
+reconnects matches one that was never interrupted. Across a seam, no row the window had is lost and its screen matches
 shell's.
 
 A window resized while away applies the new size before the output it missed,

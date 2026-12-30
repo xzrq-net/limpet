@@ -5,15 +5,23 @@ use std::collections::VecDeque;
 
 use anyhow::{Result, ensure};
 
-use crate::{vt::Terminal, wire::Size};
+use crate::{
+    vt::Terminal,
+    wire::{Overlay, Size},
+};
 
 const TAIL: usize = 16 << 20;
 const HISTORY: usize = 10_000;
 
+/// ghostty draws a progress report over the terminal, in red for this state. Nothing in the terminal changes except that
+/// a sequence cut short is canceled, as is needed for this one to be recognized. Drop an incomplete UTF-8 character first.
+pub const SHOW_BAR: &[u8] = b"\x18\x1b\\\x1b]9;4;2\x1b\\";
+const HIDE_BAR: &[u8] = b"\x1b]9;4;0\x1b\\";
+
 /// Enter once per cover, after dropping tab's incomplete UTF-8 character.
 /// Cancel the parser before switching screens. Switch before homing the cursor.
 /// Leave autowrap alone because it also controls primary reflow on resize.
-pub const ENTER_COVER: &[u8] = b"\x18\x1b\\\x1b[?1049h\x1b[?2026l\x1b[?2048l\x1b[?6l\x1b[?69l\x1b[r\
+pub const ENTER_COVER: &[u8] = b"\x18\x1b\\\x1b]9;4;0\x1b\\\x1b[?1049h\x1b[?2026l\x1b[?2048l\x1b[?6l\x1b[?69l\x1b[r\
     \x1b[4l\x1b[2l\x1b[?1l\x1b[?66l\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\
     \x1b[?1006l\x1b[?2004l\x1b[=0u\x1b[>4;0m\x1b[?25h\x1b[0m\x1b]8;;\x1b\\\x1b[2J\x1b[H";
 
@@ -118,18 +126,18 @@ impl Session {
         self.screen.resize(size)
     }
 
-    pub fn attach(&mut self, output: u64, covered: bool, size: Size) -> Result<Resume> {
+    pub fn attach(&mut self, output: u64, overlay: Overlay, size: Size) -> Result<Resume> {
         ensure!(!self.attached, "already attached");
         // The final ack may have been lost. Those bytes were drawn at the old size.
         self.advance(output)?;
         self.resize(size)?;
-        let restore = if output < self.start {
-            self.screen.seam()?
-        } else if covered {
-            self.screen.uncover()?
-        } else {
-            Vec::new()
-        };
+        let mut restore = if overlay == Overlay::Bar { HIDE_BAR.to_vec() } else { Vec::new() };
+        restore.extend(match overlay {
+            _ if output < self.start => self.screen.seam()?,
+            Overlay::Nothing => Vec::new(),
+            Overlay::Bar => self.screen.continuation()?,
+            Overlay::Cover => self.screen.uncover()?,
+        });
         // Preparing a seam doesn't acknowledge it. Another attach may need the same history.
         self.attached = true;
         Ok(Resume { restore, output: self.start })
@@ -179,6 +187,17 @@ mod tests {
             self.utf8.clear();
             self.write(ENTER_COVER);
             self.write(b"\x1b]2;offline\x07reconnecting...\r\n\x1b[33mplease wait\x1b[0m\r\n\n\n\n\n\n\n\n\n\n\n");
+        }
+
+        fn draw(&mut self, overlay: Overlay) {
+            match overlay {
+                Overlay::Nothing => {}
+                Overlay::Bar => {
+                    self.utf8.clear();
+                    self.write(&SHOW_BAR.repeat(2));
+                }
+                Overlay::Cover => self.cover(),
+            }
         }
 
         fn resume(&mut self, resume: Resume) {
@@ -267,6 +286,10 @@ mod tests {
         })
     }
 
+    fn overlay() -> impl Strategy<Value = Overlay> {
+        prop::sample::select(vec![Overlay::Nothing, Overlay::Bar, Overlay::Cover])
+    }
+
     fn resize() -> impl Strategy<Value = Size> {
         prop_oneof![
             Just(SIZE),
@@ -282,8 +305,8 @@ mod tests {
     #[test]
     fn backpressure_and_offsets() {
         let mut s = Session::with_limits(SIZE, 5, 3).unwrap();
-        assert!(s.attach(1, false, SIZE).is_err());
-        assert_eq!(s.attach(0, false, SIZE).unwrap().output, 0);
+        assert!(s.attach(1, Overlay::Nothing, SIZE).is_err());
+        assert_eq!(s.attach(0, Overlay::Nothing, SIZE).unwrap().output, 0);
         assert_eq!(s.read_limit(), 5);
         s.feed(b"abcde").unwrap();
         assert_eq!(s.read_limit(), 0);
@@ -299,7 +322,7 @@ mod tests {
         s.feed(b"ij").unwrap();
         // link delivered two more bytes than its last ack. Exactly at the
         // start of the retained tail there is no seam.
-        let resume = s.attach(5, false, SIZE).unwrap();
+        let resume = s.attach(5, Overlay::Nothing, SIZE).unwrap();
         assert!(resume.restore.is_empty());
         assert_eq!(resume.output, 5);
         assert_eq!(s.read_limit(), 0);
@@ -319,7 +342,7 @@ mod tests {
             s.feed(format!("row{i}\r\n").as_bytes()).unwrap();
         }
         s.feed(b"\x1b[?1049h\x1b[HaltTAIL").unwrap();
-        let first = s.attach(0, false, SIZE).unwrap();
+        let first = s.attach(0, Overlay::Nothing, SIZE).unwrap();
         let text = str::from_utf8(&first.restore).unwrap();
         assert!(text.contains("output skipped"));
         // 93..99 and one blank row are active. Only the three preceding
@@ -328,13 +351,13 @@ mod tests {
         assert!(text.contains("row90\r\nrow91\r\nrow92\r\nrow93"));
         assert_eq!(s.tail(first.output).unwrap(), b"TAIL");
         s.detach();
-        let retry = s.attach(0, true, SIZE).unwrap();
+        let retry = s.attach(0, Overlay::Cover, SIZE).unwrap();
         assert_eq!(first.restore, retry.restore);
         assert_eq!(first.output, retry.output);
         s.ack(retry.output).unwrap();
         assert_eq!(s.screen.primary().rows(true), s.screen.primary().rows(false));
         s.detach();
-        assert!(s.attach(retry.output, false, SIZE).unwrap().restore.is_empty());
+        assert!(s.attach(retry.output, Overlay::Nothing, SIZE).unwrap().restore.is_empty());
     }
 
     #[test]
@@ -342,17 +365,17 @@ mod tests {
         let bytes = "🦀\x1b[1;34m你好\x1b]2;naïve\x1b\\\x1b]8;;https://e.x/\x1b\\link\x1b]8;;\x1b\\!".as_bytes();
         let mut reference = Window::new();
         reference.deliver(bytes);
-        for cut in 0..=bytes.len() {
+        for (cut, overlay) in (0..=bytes.len()).flat_map(|cut| [(cut, Overlay::Bar), (cut, Overlay::Cover)]) {
             let mut s = Session::new(SIZE).unwrap();
             let mut w = Window::new();
-            s.attach(0, false, SIZE).unwrap();
+            s.attach(0, Overlay::Nothing, SIZE).unwrap();
             s.feed(&bytes[..cut]).unwrap();
             w.deliver(&bytes[..cut]);
             s.ack(w.output).unwrap();
             s.detach();
-            w.cover();
+            w.draw(overlay);
             s.feed(&bytes[cut..]).unwrap();
-            w.resume(s.attach(w.output, true, SIZE).unwrap());
+            w.resume(s.attach(w.output, overlay, SIZE).unwrap());
             w.drain(&s);
             w.vt.assert_matches(&reference.vt, true, &[]);
         }
@@ -365,7 +388,7 @@ mod tests {
         let mut reference = Window::new();
         let new = Size { cols: 23, ..SIZE };
         let before = b"abcdefghijklmnopabcdefghijklmnop\x1b[?1049h\x1b[Habcdefghijklmnopqrstuvwxyz";
-        s.attach(0, false, SIZE).unwrap();
+        s.attach(0, Overlay::Nothing, SIZE).unwrap();
         s.feed(before).unwrap();
         w.deliver(before);
         reference.deliver(before);
@@ -373,7 +396,7 @@ mod tests {
         w.cover();
         w.vt.resize(new).unwrap();
         reference.vt.resize(new).unwrap();
-        w.resume(s.attach(w.output, true, new).unwrap());
+        w.resume(s.attach(w.output, Overlay::Cover, new).unwrap());
         w.vt.assert_matches(&reference.vt, true, &[]);
         w.vt.primary().assert_matches(&reference.vt.primary(), true, &[]);
     }
@@ -382,27 +405,27 @@ mod tests {
         #[test]
         fn repeated_disconnects(
             limit in 1usize..65,
-            steps in prop::collection::vec((0usize..90, any::<u8>(), any::<bool>(), any::<bool>()), 2..30),
+            steps in prop::collection::vec((0usize..90, any::<u8>(), overlay(), any::<bool>()), 2..30),
         ) {
             let mut s = Session::with_limits(SIZE, limit, 5).unwrap();
             let mut w = Window::new();
             let mut reference = Window::new();
-            let mut covered = false;
-            for (n, fraction, cover, lose) in steps {
+            let mut drawn = Overlay::Nothing;
+            for (n, fraction, overlay, lose) in steps {
                 let pending: Vec<_> = (0..n).map(|i| b'a' + (i % 26) as u8).collect();
                 s.feed(&pending).unwrap();
                 reference.deliver(&pending);
-                if cover && !covered {
-                    w.cover();
-                    covered = true;
+                if drawn == Overlay::Nothing {
+                    w.draw(overlay);
+                    drawn = overlay;
                 }
-                let resume = s.attach(w.output, covered, SIZE).unwrap();
+                let resume = s.attach(w.output, drawn, SIZE).unwrap();
                 assert_eq!(resume.output, w.output.max(reference.output.saturating_sub(limit as u64)));
-                assert_eq!(!resume.restore.is_empty(), covered || resume.output > w.output);
+                assert_eq!(!resume.restore.is_empty(), drawn != Overlay::Nothing || resume.output > w.output);
                 assert_eq!(s.read_limit() as u64 + s.end() - resume.output, limit as u64);
                 if !lose {
                     w.resume(resume);
-                    covered = false;
+                    drawn = Overlay::Nothing;
                     w.drain(&s);
                     assert_eq!(w.output, reference.output);
                     w.vt.assert_matches(&reference.vt, false, &[]);
@@ -411,7 +434,7 @@ mod tests {
                 }
                 s.detach();
             }
-            w.resume(s.attach(w.output, covered, SIZE).unwrap());
+            w.resume(s.attach(w.output, drawn, SIZE).unwrap());
             w.drain(&s);
             w.vt.assert_matches(&reference.vt, false, &[]);
         }
@@ -419,30 +442,28 @@ mod tests {
         #[test]
         fn within_tail(
             bytes in stream(), cut in any::<prop::sample::Index>(), ack in any::<prop::sample::Index>(),
-            covered in any::<bool>(), size in resize(), losses in 0..3,
+            overlay in overlay(), size in resize(), losses in 0..3,
         ) {
             let cut = cut.index(bytes.len() + 1);
             let mut s = Session::with_limits(SIZE, bytes.len(), 5).unwrap();
             let mut window = Window::new();
             let mut uninterrupted = Window::new();
-            s.attach(0, false, SIZE).unwrap();
+            s.attach(0, Overlay::Nothing, SIZE).unwrap();
             s.feed(&bytes[..cut]).unwrap();
             window.deliver(&bytes[..cut]);
             uninterrupted.deliver(&bytes[..cut]);
             s.ack(ack.index(cut + 1) as u64).unwrap();
             s.detach();
             s.feed(&bytes[cut..]).unwrap();
-            if covered {
-                window.cover();
-            }
+            window.draw(overlay);
             window.vt.resize(size).unwrap();
-            uninterrupted.vt.resize_reference(size, covered);
+            uninterrupted.vt.resize_reference(size, overlay == Overlay::Cover);
             for _ in 0..losses {
-                s.attach(window.output, covered, size).unwrap();
+                s.attach(window.output, overlay, size).unwrap();
                 s.detach();
             }
-            let resume = s.attach(window.output, covered, size).unwrap();
-            assert_eq!(resume.restore.is_empty(), !covered);
+            let resume = s.attach(window.output, overlay, size).unwrap();
+            assert_eq!(resume.restore.is_empty(), overlay == Overlay::Nothing);
             assert_eq!(resume.output, cut as u64);
             window.resume(resume);
             assert_eq!(window.utf8, uninterrupted.utf8);
@@ -457,13 +478,13 @@ mod tests {
         #[test]
         fn overflow(
             prefix in stream(), missed in stream(), cut in any::<prop::sample::Index>(),
-            ack in any::<prop::sample::Index>(), covered in any::<bool>(), size in resize(),
+            ack in any::<prop::sample::Index>(), overlay in overlay(), size in resize(),
             limit in 1usize..64, losses in 0..3,
         ) {
             let cut = cut.index(prefix.len() + 1);
             let mut s = Session::with_limits(SIZE, limit, 5).unwrap();
             let mut window = Window::new();
-            s.attach(0, false, SIZE).unwrap();
+            s.attach(0, Overlay::Nothing, SIZE).unwrap();
             for part in prefix[..cut].chunks(limit) {
                 s.ack(window.output).unwrap();
                 s.feed(part).unwrap();
@@ -476,16 +497,14 @@ mod tests {
             if s.end() <= window.output + limit as u64 {
                 s.feed(&[b'.'; 64]).unwrap();
             }
-            if covered {
-                window.cover();
-            }
+            window.draw(overlay);
             window.vt.resize(size).unwrap();
             let mut before = window.vt.archived_rows();
             for _ in 0..losses {
-                s.attach(window.output, covered, size).unwrap();
+                s.attach(window.output, overlay, size).unwrap();
                 s.detach();
             }
-            let resume = s.attach(window.output, covered, size).unwrap();
+            let resume = s.attach(window.output, overlay, size).unwrap();
             assert_eq!(resume.output, s.end() - limit as u64);
             window.resume(resume);
             window.vt.assert_matches(&s.screen, false, &window.utf8);

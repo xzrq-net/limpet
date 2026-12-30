@@ -31,6 +31,8 @@ use tempfile::TempDir;
 
 const LIMPET: &str = env!("CARGO_BIN_EXE_limpet");
 /// For things that should happen soon. Much longer than any takes, unless it never happens.
+const SHOW_BAR: &str = "\x1b]9;4;2\x1b\\";
+const HIDE_BAR: &str = "\x1b]9;4;0\x1b\\";
 const PATIENCE: Duration = Duration::from_secs(30);
 const PROMPT: &str = "ready> ";
 
@@ -368,6 +370,8 @@ impl Process {
 /// not always at the end of a line.
 fn assert_counts(output: &str, prefix: &str, n: usize) {
     let number = |s: &str| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok();
+    // The bar can come and go anywhere. The terminal does not show it as text.
+    let output = output.replace(SHOW_BAR, "").replace(HIDE_BAR, "").replace("\x18\x1b\\", "");
     let numbers: Vec<usize> = output.split(prefix).skip(1).filter_map(number).collect();
     if let Some(i) = (0..n).find(|&i| numbers.get(i) != Some(&(i + 1))) {
         let at = output.find(&format!("{prefix}{i}\r\n")).unwrap_or(0);
@@ -530,15 +534,16 @@ fn outage() {
     closed.close();
     assert!(shell.alive() && closed_shell.alive());
 
-    // Mouse movement does not bring up the cover. A key does, and is dropped.
+    // Mouse movement is dropped. Keys are not.
     window.type_keys("\x1b[<35;10;5M");
-    window.type_keys("x");
-    window.expect("Reconnecting to box");
-    assert_eq!(window.all().matches("\x1b[?1049h").count(), 2, "one cover to connect and one now");
+    window.expect(SHOW_BAR);
+    window.type_keys("echo away-$((40+4))\r");
     world.go_online();
-    window.expect("\x1b[?1049l");
+    window.expect(HIDE_BAR);
     window.expect("late-43");
+    window.expect("away-44");
     window.run("true");
+    assert_eq!(window.all().matches("\x1b[?1049h").count(), 1, "no cover but the one to connect");
     let output = window.all();
     assert_counts(&output, "line-", 3000);
     assert_eq!(output.matches("typed-41-").count(), 1);
@@ -679,6 +684,23 @@ fn typing_into_a_new_tab_waits_for_its_shell() {
     window.type_keys("echo early-$((40+1))\r");
     world.start_gate(10_000);
     window.expect("early-41");
+}
+
+#[test]
+fn an_expired_ticket_drops_what_was_typed_offline() {
+    let world = World::with_tickets_for(4);
+    let mut window = world.open("box");
+    let shell = window.pid();
+    world.go_offline();
+    window.expect(SHOW_BAR);
+    window.type_keys("echo away-$((40+4))\r");
+    thread::sleep(Duration::from_secs(4));
+    world.go_online();
+    window.expect("Press Enter to renew");
+    window.type_keys("\r");
+    window.expect("\x1b[?1049l");
+    assert_eq!(window.run("echo $$"), shell.0.to_string());
+    assert!(!window.all().contains("away-44"));
 }
 
 #[test]

@@ -105,7 +105,9 @@ pub enum LinkToTab {
     Output(#[serde(with = "serde_bytes")] Vec<u8>),
     /// Cover the window, or change what the cover says.
     Cover(Cover),
-    /// The output that follows starts by redrawing the window. Forget any cover and any partial character.
+    /// Show the offline bar until the next `Redraw` or `Cover`.
+    Offline,
+    /// The output that follows starts by redrawing the window. Forget any cover, bar and partial character.
     Redraw,
     /// Run `ssh HOST limpet enroll` with these arguments and answer with `Enrolled`.
     Enroll {
@@ -116,10 +118,17 @@ pub enum LinkToTab {
     Exit(Exit),
 }
 
+/// What limpet has drawn on a window, which shell must take down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Overlay {
+    Nothing,
+    Bar,
+    Cover,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cover {
     Connecting,
-    Offline,
     /// No live ticket; Enter renews.
     Expired,
     /// Another tab is renewing.
@@ -185,8 +194,7 @@ pub struct Attach {
     pub id: Id,
     /// Output bytes the window has.
     pub output: u64,
-    /// The window shows a cover that shell must take down.
-    pub covered: bool,
+    pub overlay: Overlay,
     pub size: Size,
     /// Present until shell has answered once. Without it, a missing shell is `Exit::Lost`.
     pub start: Option<Start>,

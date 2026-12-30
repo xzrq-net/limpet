@@ -28,8 +28,8 @@ use crate::{
     ticket::check_laptop,
     tls::{self, WRONG_KEY, WRONG_PROTOCOL},
     wire::{
-        self, Attach, CHUNK, Cover, EXPIRED, Enrollment, FromShell, Id, LinkToTab, Size, Start, TabToLink, Tabs,
-        ToShell, Welcome,
+        self, Attach, CHUNK, Cover, EXPIRED, Enrollment, FromShell, Id, LinkToTab, Overlay, Size, Start, TabToLink,
+        Tabs, ToShell, Welcome,
     },
 };
 
@@ -39,8 +39,8 @@ const INPUT_IN_FLIGHT: usize = 1 << 20;
 const RETRY: Duration = Duration::from_secs(1);
 /// The same when no tab is waiting, only shells to hang up.
 const IDLE_RETRY: Duration = Duration::from_secs(60);
-/// How long to hold keys pressed while offline before dropping them and saying so. Most reconnects are quicker.
-const GRACE: Duration = Duration::from_secs(1);
+/// How long to be offline before saying so. Most reconnects are quicker.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Limits each attempt, so that one begun without a network does not delay the one that will succeed.
 const ATTEMPT: Duration = Duration::from_secs(3);
 
@@ -363,8 +363,9 @@ struct Tab {
     /// Output bytes passed to the tab.
     output: u64,
     input: Input,
-    /// Keys were pressed while offline: until when to hold them, and where in the input they start.
-    held: Option<(Instant, u64)>,
+    /// Offline, and will show the bar at this time.
+    bar_at: Option<Instant>,
+    bar: bool,
     cover: Option<Cover>,
     /// This tab will enroll without being asked: only a new one, and only once.
     eager: bool,
@@ -381,6 +382,8 @@ struct Tab {
 struct Input {
     start: u64,
     bytes: VecDeque<u8>,
+    /// The end of what any shell stream was given.
+    sent: u64,
 }
 
 /// The stream to a tab's shell.
@@ -416,7 +419,8 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
         start: Some(start),
         output: 0,
         input: Input::default(),
-        held: None,
+        bar_at: None,
+        bar: false,
         cover: None,
         eager: true,
         enrolling: false,
@@ -429,7 +433,7 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
         loop {
             tab.attach().await?;
             let to_shell = tab.shell.as_ref().map(|s| s.to.clone());
-            let (waiting, held) = (tab.waiting, tab.held);
+            let (waiting, bar_at) = (tab.waiting, tab.bar_at);
             select! {
                 // Always read, so that the tab closing is noticed whatever else is stuck.
                 frame = from_tab.recv() => match frame {
@@ -455,8 +459,10 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
                     None => tab.disconnected(),
                 },
                 () = sleep_until(tab.retry), if waiting => tab.waiting = false,
-                () = sleep_until(held.map_or(tab.retry, |(until, _)| until)), if held.is_some() => {
-                    tab.cover(Cover::Offline).await?;
+                () = sleep_until(bar_at.unwrap_or(tab.retry)), if bar_at.is_some() => {
+                    tab.bar_at = None;
+                    tab.bar = true;
+                    to_tab.send(LinkToTab::Offline).await?;
                 }
             }
         }
@@ -511,9 +517,13 @@ impl Tab {
                 self.cover(Cover::Renewing).await
             }
             State::Mismatch => self.cover(Cover::Mismatch).await,
-            State::Offline if self.start.is_some() => self.cover(Cover::Connecting).await,
-            State::Offline if self.cover.is_some() => self.cover(Cover::Offline).await,
-            State::Offline => Ok(()),
+            State::Offline if self.start.is_some() || self.cover.is_some() => self.cover(Cover::Connecting).await,
+            State::Offline => {
+                if !self.bar {
+                    self.bar_at.get_or_insert(Instant::now() + PATIENCE);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -525,8 +535,10 @@ impl Tab {
     }
 
     async fn cover(&mut self, cover: Cover) -> Result<()> {
-        if let Some((_, start)) = self.held.take() {
-            self.input.bytes.truncate((start - self.input.start) as usize);
+        (self.bar_at, self.bar) = (None, false);
+        if cover != Cover::Connecting {
+            // Much may have changed by the time that there is a shell again.
+            self.input.drop_unsent();
         }
         if self.cover.as_ref() != Some(&cover) {
             self.cover = Some(cover.clone());
@@ -549,7 +561,6 @@ impl Tab {
             self.enrolling = true;
             // The tab is busy with ssh and takes nothing else, so leave nothing that could send to it.
             self.shell = None;
-            self.held = None;
             self.cover = Some(Cover::Renewing);
             let (laptop, public_key) = (link.laptop.clone(), link.key.public.clone());
             self.to_tab.send(LinkToTab::Enroll { laptop, public_key }).await?;
@@ -560,16 +571,17 @@ impl Tab {
     async fn receive(&mut self, link: &Link, frame: TabToLink) -> Result<()> {
         match frame {
             TabToLink::Open { .. } => bail!("second Open"),
-            // What is typed into a new tab waits for its shell, as it would in a local one.
-            TabToLink::Input { bytes, .. }
-                if self.shell.is_some() || (self.start.is_some() && self.cover == Some(Cover::Connecting)) =>
-            {
-                self.input.bytes.extend(bytes)
-            }
             TabToLink::Input { bytes, key } => {
-                if self.cover.is_none() && (key || self.held.is_some()) {
-                    let end = self.input.start + self.input.bytes.len() as u64;
-                    self.held.get_or_insert((Instant::now() + GRACE, end));
+                let keep = match &self.cover {
+                    _ if self.shell.is_some() => true,
+                    // The mouse has moved on by the time that there is a shell again.
+                    None => key,
+                    // A new tab.
+                    Some(Cover::Connecting) => self.start.is_some(),
+                    // Under a cover, keys are not encoded the way the program asked for.
+                    Some(_) => false,
+                };
+                if keep {
                     self.input.bytes.extend(bytes);
                 }
             }
@@ -611,13 +623,18 @@ impl Tab {
         let attach = Attach {
             id: self.id.clone(),
             output: self.output,
-            covered: self.cover.is_some(),
+            overlay: match &self.cover {
+                Some(_) => Overlay::Cover,
+                None if self.bar => Overlay::Bar,
+                None => Overlay::Nothing,
+            },
             size: self.size,
             start: self.start.clone(),
         };
         shell.to.send(ToShell::Attach(attach)).await?;
         self.shell = Some(shell);
-        self.held = None;
+        // Too late: shell has been told what the window shows.
+        self.bar_at = None;
         Ok(())
     }
 
@@ -640,6 +657,7 @@ impl Tab {
                     }
                 }
                 self.cover = None;
+                self.bar = false;
                 self.output = output;
             }
             FromShell::Output(bytes) => {
@@ -680,6 +698,7 @@ impl Tab {
         } else {
             let bytes = self.unsent_input(sent).to_vec();
             shell.input = Some(sent + bytes.len() as u64);
+            self.input.sent = self.input.sent.max(sent + bytes.len() as u64);
             ToShell::Input(bytes)
         };
         self.shell = Some(shell);
@@ -688,6 +707,10 @@ impl Tab {
 }
 
 impl Input {
+    fn drop_unsent(&mut self) {
+        self.bytes.truncate(self.sent.saturating_sub(self.start) as usize);
+    }
+
     fn acknowledge(&mut self, input: u64) -> Result<()> {
         let count = input.checked_sub(self.start).filter(|&n| n <= self.bytes.len() as u64);
         self.bytes.drain(..count.context("invalid input acknowledgement")? as usize);

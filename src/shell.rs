@@ -153,7 +153,7 @@ impl Shell {
         self.detach();
         // link sends again what the pty has not had.
         self.typed.clear();
-        let resume = self.session.attach(attach.output, attach.covered, attach.size)?;
+        let resume = self.session.attach(attach.output, attach.overlay, attach.size)?;
         resize(&self.pty, attach.size)?;
         let mut first = VecDeque::from([FromShell::Attached { input: self.written }]);
         first.extend(resume.restore.chunks(CHUNK).map(|part| FromShell::Restore(part.into())));
