@@ -1,3 +1,5 @@
 /.direnv/
 /temp/*
 !/temp/.keep
+/target/
+/result

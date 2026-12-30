@@ -5,11 +5,27 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
-  outputs = {nixpkgs, ...}: let
-    pkgs = import nixpkgs {system = "x86_64-linux";};
+  outputs = {
+    self,
+    nixpkgs,
+  }: let
+    forAllSystems = nixpkgs.lib.genAttrs ["x86_64-linux" "aarch64-linux"];
+    pkgsFor = system: nixpkgs.legacyPackages.${system};
   in {
-    devShells.x86_64-linux.default = pkgs.mkShell {
-      packages = [];
-    };
+    packages = forAllSystems (system: {
+      default = (pkgsFor system).callPackage ./nix/package.nix {};
+    });
+
+    homeModules.default = import ./nix/home.nix self;
+    nixosModules.default = import ./nix/nixos.nix self;
+
+    devShells = forAllSystems (system: let
+      pkgs = pkgsFor system;
+    in {
+      default = pkgs.mkShell {
+        inputsFrom = [self.packages.${system}.default];
+        packages = with pkgs; [clippy rustfmt rust-analyzer];
+      };
+    });
   };
 }

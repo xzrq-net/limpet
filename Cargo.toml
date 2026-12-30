@@ -1,0 +1,26 @@
+[package]
+name = "limpet"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
+clap = { version = "4.6.10", features = ["derive"] }
+postcard = { version = "1.2.0", features = ["use-std"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11.19", default-features = false }
+rustix = { version = "1.1.7", features = ["fs", "process", "pty", "stdio", "system", "termios"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_bytes = "0.11.19"
+serde_json = "1.0.157"
+tokio = { version = "1.55.1", features = ["rt", "macros", "net", "io-util", "process", "signal", "time", "sync"] }
+
+[build-dependencies]
+bindgen = "0.73.2"
+pkg-config = "0.3.34"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
