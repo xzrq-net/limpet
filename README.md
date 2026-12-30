@@ -54,6 +54,8 @@ configuration (home-manager's `programs.zsh.initContent`):
 
 ## Good to know
 
+- **A red bar along the top** means that the host is out of reach. Keep typing if
+  you like: it is all delivered on reconnect, unless the ticket expires first.
 - **Upgrading.** Restarting `limpet-link` closes every tab, so a configuration
   switch leaves the old one running. Restart it when it suits you:
   `systemctl --user restart limpet-link`. `limpet-gate` can restart at any time.
