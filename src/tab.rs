@@ -39,6 +39,8 @@ pub async fn run(host: &str) -> Result<i32> {
     let (mut from_link, to_link) = (wire::reader(from_link), wire::writer(to_link));
 
     let tty = Tty::open()?;
+    // Before asking for the size, because window managers often resize a new window at once.
+    let mut resized = signal(SignalKind::window_change())?;
     let mut window = Window { tty: &tty, host, cover: None, held: Vec::new() };
     window.tty.write(format!("\x1b]2;{host}\x1b\\").as_bytes()).await?;
 
@@ -53,7 +55,6 @@ pub async fn run(host: &str) -> Result<i32> {
     let here = tabs_dir(&dir).join(host).join(id.to_string());
     window.tty.write(format!("\x1b]7;kitty-shell-cwd://localhost{}\x1b\\", here.display()).as_bytes()).await?;
 
-    let mut resized = signal(SignalKind::window_change())?;
     let mut buf = vec![0; CHUNK];
     loop {
         select! {

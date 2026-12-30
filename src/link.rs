@@ -1,7 +1,7 @@
 //! The laptop's service: one connection per host, and for each tab how far its window and its input have got.
 
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     future::pending,
     net::SocketAddr,
@@ -18,7 +18,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     process::Command,
     select,
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until, timeout},
 };
@@ -37,6 +37,10 @@ use crate::{
 const INPUT_IN_FLIGHT: usize = 1 << 20;
 /// Between attempts to connect to a host, and to a shell on a host that is connected.
 const RETRY: Duration = Duration::from_secs(1);
+/// The same when no tab is waiting, only shells to hang up.
+const IDLE_RETRY: Duration = Duration::from_secs(60);
+/// How long to hold keys pressed while offline before dropping them and saying so. Most reconnects are quicker.
+const GRACE: Duration = Duration::from_secs(1);
 /// Limits each attempt, so that one begun without a network does not delay the one that will succeed.
 const ATTEMPT: Duration = Duration::from_secs(3);
 
@@ -52,8 +56,15 @@ struct Link {
 
 #[derive(Default)]
 struct OpenTabs {
-    open: BTreeSet<u64>,
+    /// With the name of the host.
+    open: BTreeMap<u64, String>,
     next: u64,
+}
+
+impl OpenTabs {
+    fn any_on(&self, host: &Host) -> bool {
+        self.open.values().any(|name| *name == host.name)
+    }
 }
 
 struct Host {
@@ -61,6 +72,8 @@ struct Host {
     /// From the last enrollment.
     gate: Mutex<Option<Enrollment>>,
     state: watch::Sender<State>,
+    /// Cuts short the wait for the next attempt.
+    new_tab: Notify,
     /// Why it cannot be reached, as last logged.
     trouble: Mutex<String>,
 }
@@ -86,6 +99,8 @@ enum State {
     Renewing,
     Offline,
     Mismatch,
+    /// Disconnected because no tab needs it. The next tab makes this `Offline`.
+    Idle,
     Online(Connection),
 }
 
@@ -135,7 +150,13 @@ impl Link {
         let mut hosts = self.hosts.lock().unwrap();
         let host = hosts.entry(name.into()).or_insert_with(|| {
             let state = watch::Sender::new(State::Expired);
-            let host = Arc::new(Host { name: name.into(), gate: Mutex::default(), state, trouble: Mutex::default() });
+            let host = Arc::new(Host {
+                name: name.into(),
+                gate: Mutex::default(),
+                state,
+                new_tab: Notify::new(),
+                trouble: Mutex::default(),
+            });
             tokio::spawn(stay_connected(self.clone(), host.clone()));
             host
         });
@@ -143,24 +164,32 @@ impl Link {
     }
 }
 
-/// Runs for as long as link does, even without tabs: gate may still have to hear that they closed.
+/// Connects while there are tabs, and after that until gate has heard that they closed.
 async fn stay_connected(link: Arc<Link>, host: Arc<Host>) {
     let mut state = host.state.subscribe();
     loop {
-        // In the other states it is up to a tab to enroll.
+        // In the other states it is up to a tab.
         _ = state.wait_for(|s| matches!(s, State::Offline | State::Mismatch)).await;
         match connect(&link, &host).await {
             Ok(connection) => {
                 host.trouble.lock().unwrap().clear();
                 eprintln!("{}: connected to {}", host.name, connection.remote_address());
+                let began = Instant::now();
                 let why = stay(&link, &host, &connection).await;
-                eprintln!("{}: disconnected: {why}", host.name);
-                host.state.send_replace(why.into());
+                host.state.send_replace(why);
+                // One that lasted is worth replacing at once.
+                if began.elapsed() > RETRY {
+                    continue;
+                }
             }
             Err(why) => {
                 host.state.send_replace(why);
-                sleep(RETRY).await;
             }
+        }
+        let pause = if link.tabs.borrow().any_on(&host) { RETRY } else { IDLE_RETRY };
+        select! {
+            () = sleep(pause) => {}
+            () = host.new_tab.notified() => {}
         }
     }
 }
@@ -234,19 +263,23 @@ impl From<ConnectionError> for State {
     }
 }
 
-/// Keeps gate informed of which tabs are open, until the connection ends.
-async fn stay(link: &Link, host: &Host, connection: &Connection) -> ConnectionError {
+/// Keeps gate informed of which tabs are open, until the connection ends or none are on this host.
+async fn stay(link: &Link, host: &Host, connection: &Connection) -> State {
     let mut tabs = link.tabs.subscribe();
     let inform = async {
         let (mut to_gate, mut from_gate) = connection.open_bi().await?;
         let mut online = false;
         loop {
-            let list = {
+            let (list, needed) = {
                 let tabs = tabs.borrow_and_update();
-                Tabs { link: link.id, open: tabs.open.iter().copied().collect(), next: tabs.next }
+                let list = Tabs { link: link.id, open: tabs.open.keys().copied().collect(), next: tabs.next };
+                (list, tabs.any_on(host))
             };
             wire::send(&mut to_gate, &list).await?;
             wire::recv::<Welcome>(&mut from_gate).await?.context("gate closed its first stream")?;
+            if !needed {
+                return Ok(());
+            }
             if !online {
                 online = true;
                 host.state.send_replace(State::Online(connection.clone()));
@@ -255,13 +288,26 @@ async fn stay(link: &Link, host: &Host, connection: &Connection) -> ConnectionEr
         }
     };
     let result: Result<()> = select! {
+        // First, because when the connection ends inform fails too, but does not know why.
+        biased;
+        why = connection.closed() => {
+            eprintln!("{}: disconnected: {why}", host.name);
+            return why.into();
+        }
         result = inform => result,
-        why = connection.closed() => return why,
     };
-    if let Err(e) = result {
-        connection.close(0u32.into(), format!("{e:#}").as_bytes());
+    match result {
+        Ok(()) => {
+            eprintln!("{}: disconnected: no tabs", host.name);
+            connection.close(0u32.into(), b"no tabs");
+            State::Idle
+        }
+        Err(e) => {
+            eprintln!("{}: disconnected: {e:#}", host.name);
+            connection.close(0u32.into(), b"");
+            State::Offline
+        }
     }
-    connection.closed().await
 }
 
 // ---- Tabs ----
@@ -279,7 +325,7 @@ impl Registration {
         link.tabs.send_if_modified(|tabs| {
             tab = tabs.next;
             tabs.next += 1;
-            tabs.open.insert(tab);
+            tabs.open.insert(tab, host.into());
             false
         });
         let id = Id { link: link.id, tab };
@@ -317,13 +363,16 @@ struct Tab {
     /// Output bytes passed to the tab.
     output: u64,
     input: Input,
+    /// Keys were pressed while offline: until when to hold them, and where in the input they start.
+    held: Option<(Instant, u64)>,
     cover: Option<Cover>,
     /// This tab will enroll without being asked: only a new one, and only once.
     eager: bool,
     /// This tab is enrolling now.
     enrolling: bool,
     shell: Option<Shell>,
-    /// Do not attach before this.
+    /// Do not attach before `retry`, if waiting for it.
+    waiting: bool,
     retry: Instant,
 }
 
@@ -357,6 +406,7 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
     to_tab.send(LinkToTab::Opened { id: id.clone() }).await?;
 
     let host = link.host(&host);
+    host.new_tab.notify_one();
     let mut state = host.state.subscribe();
     let mut tab = Tab {
         host,
@@ -366,10 +416,12 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
         start: Some(start),
         output: 0,
         input: Input::default(),
+        held: None,
         cover: None,
         eager: true,
         enrolling: false,
         shell: None,
+        waiting: false,
         retry: Instant::now(),
     };
     let result = async {
@@ -377,6 +429,7 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
         loop {
             tab.attach().await?;
             let to_shell = tab.shell.as_ref().map(|s| s.to.clone());
+            let (waiting, held) = (tab.waiting, tab.held);
             select! {
                 // Always read, so that the tab closing is noticed whatever else is stuck.
                 frame = from_tab.recv() => match frame {
@@ -401,7 +454,10 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
                     Some(slot) => slot.send(tab.news()?),
                     None => tab.disconnected(),
                 },
-                () = sleep_until(tab.retry), if tab.shell.is_none() && tab.retry > Instant::now() => {}
+                () = sleep_until(tab.retry), if waiting => tab.waiting = false,
+                () = sleep_until(held.map_or(tab.retry, |(until, _)| until)), if held.is_some() => {
+                    tab.cover(Cover::Offline).await?;
+                }
             }
         }
     }
@@ -432,10 +488,20 @@ impl Tab {
     /// Every change means that the old connection, if there was one, is gone.
     async fn host_changed(&mut self, link: &Link) -> Result<()> {
         self.shell = None;
-        self.retry = Instant::now();
+        self.waiting = false;
         let state = self.host.state.borrow().clone();
         match state {
             State::Online(_) => Ok(()),
+            State::Idle => {
+                self.host.state.send_if_modified(|state| {
+                    let idle = matches!(state, State::Idle);
+                    if idle {
+                        *state = State::Offline;
+                    }
+                    idle
+                });
+                Ok(())
+            }
             State::Expired | State::Failed(_) if self.eager => self.enroll(link).await,
             State::Expired => self.cover(Cover::Expired).await,
             State::Failed(why) => self.cover(Cover::Failed(why)).await,
@@ -454,10 +520,14 @@ impl Tab {
     /// The stream ended by itself, so a new one on the same connection may do no better.
     fn disconnected(&mut self) {
         self.shell = None;
+        self.waiting = true;
         self.retry = Instant::now() + RETRY;
     }
 
     async fn cover(&mut self, cover: Cover) -> Result<()> {
+        if let Some((_, start)) = self.held.take() {
+            self.input.bytes.truncate((start - self.input.start) as usize);
+        }
         if self.cover.as_ref() != Some(&cover) {
             self.cover = Some(cover.clone());
             self.to_tab.send(LinkToTab::Cover(cover)).await?;
@@ -493,9 +563,11 @@ impl Tab {
             {
                 self.input.bytes.extend(bytes)
             }
-            TabToLink::Input { key, .. } => {
-                if key && self.cover.is_none() {
-                    self.cover(Cover::Offline).await?;
+            TabToLink::Input { bytes, key } => {
+                if self.cover.is_none() && (key || self.held.is_some()) {
+                    let end = self.input.start + self.input.bytes.len() as u64;
+                    self.held.get_or_insert((Instant::now() + GRACE, end));
+                    self.input.bytes.extend(bytes);
                 }
             }
             TabToLink::Resize(size) => self.size = size,
@@ -518,11 +590,11 @@ impl Tab {
     /// Opens a stream to the shell if there is none and there could be.
     async fn attach(&mut self) -> Result<()> {
         let State::Online(connection) = self.host.state.borrow().clone() else { return Ok(()) };
-        if self.shell.is_some() || self.retry > Instant::now() {
+        if self.shell.is_some() || self.waiting {
             return Ok(());
         }
         let Ok((to, from)) = connection.open_bi().await else {
-            self.retry = Instant::now() + RETRY;
+            self.disconnected();
             return Ok(());
         };
         let shell = Shell {
@@ -542,6 +614,7 @@ impl Tab {
         };
         shell.to.send(ToShell::Attach(attach)).await?;
         self.shell = Some(shell);
+        self.held = None;
         Ok(())
     }
 

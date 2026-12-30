@@ -132,7 +132,8 @@ pub enum Cover {
 pub enum Exit {
     Code(i32),
     Signal(i32),
-    /// The shell no longer exists and did not say why, for example because the server rebooted.
+    /// There is no program to speak of: the shell is gone, for example because the server rebooted, or could not start it
+    /// and has said why in its output.
     Lost,
 }
 

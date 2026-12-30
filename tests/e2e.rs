@@ -117,6 +117,7 @@ XDG_RUNTIME_DIR={dir}/server exec {LIMPET} "$@"
         );
         fs::write(&ssh, script).unwrap();
         fs::set_permissions(&ssh, Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.path().join("bin/sh")).unwrap();
         let mut world = Self { dir, relay: Relay::start(), link: None, gate: None };
         world.start_gate(seconds);
         world.start_link();
@@ -134,7 +135,7 @@ XDG_RUNTIME_DIR={dir}/server exec {LIMPET} "$@"
             .env("XDG_RUNTIME_DIR", self.path(machine))
             .env("HOME", self.path("home"))
             .env("PATH", path)
-            .env("SHELL", "/bin/sh");
+            .env("SHELL", self.path("bin/sh"));
         command
     }
 
@@ -407,6 +408,44 @@ fn follows_the_window_size() {
 }
 
 #[test]
+fn notices_a_resize_while_opening() {
+    let world = World::new();
+    let link = Pid::from_child(world.link.as_ref().unwrap());
+    kill_process(link, Signal::STOP).unwrap();
+    let mut window = world.launch("box", &world.path("home"));
+    // tab has the terminal and waits for link.
+    window.expect("\x1b]2;box");
+    let size = Winsize { ws_col: 100, ws_row: 30, ws_xpixel: 1000, ws_ypixel: 600 };
+    tcsetwinsize(window.pty.as_ref().unwrap(), size).unwrap();
+    kill_process(link, Signal::CONT).unwrap();
+    window.expect(PROMPT);
+    eventually("shell to be resized", || window.run("stty size | tr ' ' x") == "30x100");
+}
+
+#[test]
+fn stays_connected_only_while_there_are_tabs() {
+    let world = World::new();
+    let mut window = world.open("box");
+    let shell = window.pid();
+    window.close();
+    shell.wait_until_gone();
+    eventually("link to disconnect", || world.log("link").contains("disconnected: no tabs"));
+    world.open("box").run("true");
+    assert_eq!(world.enrollments(), 1);
+}
+
+#[test]
+fn says_why_a_shell_cannot_start() {
+    let world = World::new();
+    fs::remove_file(world.path("bin/sh")).unwrap();
+    let mut window = world.launch("box", &world.path("home"));
+    window.expect("limpet: start ");
+    window.expect("press any key to close");
+    window.type_keys("x");
+    assert_eq!(window.exit().code(), Some(1));
+}
+
+#[test]
 fn exits_without_waiting_for_background_processes() {
     let world = World::new();
     let mut window = world.open("box");
@@ -549,6 +588,7 @@ fn one_renewal_revives_all_tabs() {
     let before = world.enrollments();
     a.expect("Press Enter to renew");
     b.expect("Press Enter to renew");
+    assert_eq!(world.log("link").matches("connected to").count(), 1, "no attempt without a ticket");
 
     // The next ticket lasts.
     world.stop_gate();

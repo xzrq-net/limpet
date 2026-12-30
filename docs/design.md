@@ -36,7 +36,8 @@ costs one tab, and so that gate can be upgraded under running shells.
 1. A tab lives as long as its connection to link. If link goes away, tab exits.
 2. A shell lives as long as its tab. link lists the tabs it has open, on every
    connect before anything else and again whenever one closes, and gate hangs up
-   all other shells belonging to that laptop.
+   all other shells belonging to that laptop. link stays connected to a host only
+   while it has tabs there, and after that until gate has the final list.
 
 Rule 2 covers tabs closed while offline, crashed tabs, and a restarted link,
 which has none of the old tabs. A hangup that cannot be delivered waits for the
@@ -77,7 +78,8 @@ rebooted server has a new key; link treats the mismatch as an expired ticket.
 ssh runs in the foreground of a tab, so touch, PIN and host key prompts work
 normally. It bypasses connection sharing, so a ticket always reflects a fresh
 authentication. Only one tab per host enrolls at a time; the rest wait and
-resume with it, or are offered the prompt if that tab closes. The UDP address is the `hostname` that `ssh -G HOST` reports.
+resume with it, or are offered the prompt if that tab closes. The UDP address is
+the `hostname` that `ssh -G HOST` reports.
 
 ## Output
 
@@ -119,8 +121,10 @@ Input is numbered and acknowledged the same way once written to the pty. After a
 reconnect link resends what the pty has not had, so everything typed before the
 connection was known to be lost arrives exactly once.
 
-What is typed into a new tab waits for its shell. Otherwise, once link knows it is offline, input is dropped, and a key press brings up the
-cover to say so. Mouse movement and focus changes do not.
+What is typed into a new tab waits for its shell. In an established tab, once
+link knows it is offline, it holds keys for a second, since most reconnects are
+that quick. After that it drops them and brings up the cover to say so. Mouse
+movement and focus changes do not bring up the cover.
 
 ## The cover
 

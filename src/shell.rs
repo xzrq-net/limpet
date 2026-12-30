@@ -80,7 +80,6 @@ pub async fn run(path: PathBuf) -> Result<()> {
     // Kept open until the end, because reading the master fails while no slave is.
     let (pty, slave) = open_pty()?;
     let start = attach.start.clone().context("nothing to start")?;
-    let mut program = spawn(&path, start, &slave)?;
     let mut shell = Shell {
         pty: async_fd(pty)?,
         session: Session::new(attach.size)?,
@@ -90,6 +89,15 @@ pub async fn run(path: PathBuf) -> Result<()> {
         typed: VecDeque::new(),
         exit: None,
         output_left: usize::MAX,
+    };
+    let mut program = match spawn(&path, start, &slave) {
+        Ok(program) => Some(program),
+        Err(e) => {
+            shell.session.feed(format!("limpet: {e:#}\r\n").as_bytes())?;
+            shell.exit = Some(Exit::Lost);
+            shell.output_left = 0;
+            None
+        }
     };
     shell.attach(attach, stream)?;
 
@@ -125,7 +133,7 @@ pub async fn run(path: PathBuf) -> Result<()> {
                 shell.typed.drain(..n);
                 shell.written += n as u64;
             }
-            status = program.wait(), if shell.exit.is_none() => {
+            status = ended(&mut program), if shell.exit.is_none() => {
                 shell.exit = Some(exit(status?));
                 shell.output_left = LAST_OUTPUT;
             }
@@ -221,6 +229,13 @@ impl Shell {
         };
         self.client = Some(client);
         Ok(frame)
+    }
+}
+
+async fn ended(program: &mut Option<Child>) -> io::Result<ExitStatus> {
+    match program {
+        Some(program) => program.wait().await,
+        None => pending().await,
     }
 }
 

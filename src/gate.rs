@@ -63,15 +63,15 @@ pub async fn run(listen: SocketAddr, ticket_seconds: u64) -> Result<()> {
 
 /// Created by the first gate since boot and then kept, so tickets and connections survive a restart.
 fn private_key(path: &Path) -> Result<Vec<u8>> {
-    match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path) {
-        Ok(mut file) => {
-            let key = tls::generate()?;
-            file.write_all(&key)?;
-            Ok(key)
-        }
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(fs::read(path)?),
-        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+    if path.exists() {
+        return fs::read(path).with_context(|| format!("read {}", path.display()));
     }
+    let key = tls::generate()?;
+    // Never leaves half a key under the final name.
+    let new = path.with_extension("new");
+    fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&new)?.write_all(&key)?;
+    fs::rename(new, path)?;
+    Ok(key)
 }
 
 /// Serves one connection until it ends or its ticket runs out.
