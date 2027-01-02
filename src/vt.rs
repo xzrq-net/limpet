@@ -40,6 +40,8 @@ pub struct Terminal {
     raw: GhosttyTerminal,
     size: Size,
     history: usize,
+    /// The most bytes that drawing history may take.
+    history_limit: usize,
 }
 
 impl Drop for Terminal {
@@ -52,6 +54,11 @@ impl Drop for Terminal {
 // Match the default continuation limit of the snapshot decoder
 // (the maximum APC payload, including the kitty graphics protocol).
 const CONTINUATION_LIMIT: usize = 65 << 20;
+/// Memory for history, which is what ghostty gives a window by default.
+const HISTORY_BYTES: usize = 50_000_000;
+/// Bytes for drawing history, so that a redraw stays well within what link accepts (`HELD`). Drawing can take far more
+/// than storing: a hyperlink is stored once but written again wherever it resumes.
+const HISTORY_LIMIT: usize = 32 << 20;
 const CANCEL: &[u8] = b"\x18\x1b\\";
 const PRIMARY: &[u8] = b"\x1b[?1049l";
 const NORMAL: &[u8] = b"\x1b[?2026l\x1b[?2048l\x1b[?6l\x1b[?69l\x1b[r\x1b[?7h\x1b[4l\x1b[20l\x1b[>4;0m";
@@ -77,7 +84,7 @@ impl Terminal {
         let mut raw = null_mut();
         // SAFETY: valid dimensions, output slot and default allocator.
         unsafe { check(ghostty_terminal_new(null(), &mut raw, size.cols, size.rows))? }
-        let mut t = Self { raw, size, history };
+        let mut t = Self { raw, size, history, history_limit: HISTORY_LIMIT };
         t.apply_size(size)?;
         t.set_limit(GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES, CONTINUATION_LIMIT)?;
         t.set_limit(GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, history)?;
@@ -102,7 +109,7 @@ impl Terminal {
 
     pub fn retain_history(&mut self, retain: bool) -> Result<()> {
         // A zero byte limit also discards existing history, even on the inactive primary.
-        self.set_limit(GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, if retain { usize::MAX } else { 0 })
+        self.set_limit(GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, if retain { HISTORY_BYTES } else { 0 })
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -323,10 +330,22 @@ impl Terminal {
         })
     }
 
+    /// Where to start drawing: as far back in history as its limits allow.
+    fn oldest(&self, active: usize) -> Result<usize> {
+        // Limits in libghostty are page-granular. Bound the transfer in physical rows.
+        let limit = active.saturating_sub(self.history);
+        let (mut first, mut left) = (active, self.history_limit);
+        while first > limit {
+            let from = first.saturating_sub(100).max(limit);
+            let Some(rest) = left.checked_sub(self.format(from, first - 1, 0)?.len()) else { break };
+            (first, left) = (from, rest);
+        }
+        Ok(first)
+    }
+
     fn paint(&self, out: &mut Vec<u8>) -> Result<()> {
         let active = self.scrollback()?;
-        // Limits in libghostty are page-granular. Bound the transfer in physical rows.
-        let first = active.saturating_sub(self.history);
+        let first = self.oldest(active)?;
         let last = active + usize::from(self.size.rows) - 1;
         let rows = self.format(first, last, GHOSTTY_FORMATTER_EXTRA_TABSTOPS)?;
         for (i, line) in rows.split_inclusive(|&b| b == b'\n').enumerate() {
@@ -671,5 +690,34 @@ mod tests {
         // 1.0.2 clamps the saved pin while the active one reflows.
         assert_eq!(t.cursor().unwrap(), (9, 0, false));
         assert_eq!(reference.cursor().unwrap(), (0, 1, false));
+    }
+
+    #[test]
+    fn seam_leaves_out_history_too_long_to_draw() {
+        let long = || {
+            let mut t = Terminal::new(SIZE, 1000).unwrap();
+            t.retain_history(true).unwrap();
+            t
+        };
+        let mut t = long();
+        for row in 0..900 {
+            t.write(format!("\x1b]8;;http://{}/{row}\x1b\\{row:04}\x1b]8;;\x1b\\\r\n", "a".repeat(100)).as_bytes());
+        }
+        let whole = t.seam().unwrap().len();
+        t.history_limit = 30_000;
+        let seam = t.seam().unwrap();
+        assert!((15_000..32_000).contains(&seam.len()), "{} of {whole} bytes", seam.len());
+        let mut w = long();
+        w.write(&seam);
+        w.assert_matches(&t, false, &[]);
+        let (kept, all) = (w.archived_rows(), t.archived_rows());
+        let from = kept.iter().position(|row| all.contains(row)).unwrap();
+        assert!(all.ends_with(&kept[from..]));
+
+        // The screen itself is always drawn.
+        t.history_limit = 0;
+        let mut w = long();
+        w.write(&t.seam().unwrap());
+        w.assert_matches(&t, false, &[]);
     }
 }

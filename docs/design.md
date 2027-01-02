@@ -130,7 +130,7 @@ would.
 
 While disconnected, the program must keep running. shell keeps reading, and when
 the tail is full its oldest bytes move into the screen, which now also keeps up
-to 10,000 lines of scrollback.
+to 10,000 lines or about 50 MB of scrollback, ghostty's default.
 
 On reconnect link says how many bytes the window has:
 
@@ -145,6 +145,10 @@ A seam redraws everything instead of patching what is there because programs
 that redraw in place (shell line editors, progress bars, inline TUIs) move the
 cursor relative to rows they believe exist. One row of disagreement corrupts
 output permanently.
+
+Redrawing can take far more bytes than storing the same rows. A seam therefore
+draws at most 32 MB of scrollback, the newest, which keeps it within what link
+accepts unless the screen alone is absurdly costly.
 
 ghostty alone answers terminal queries. A program that asks while disconnected
 waits for the reconnect; a query lost to a seam is never answered.

@@ -17,7 +17,8 @@ libghostty has calls to go through both (`kitty_graphics.h`).
   cap it in shell. This is why images were turned off.
 - Budget times tabs is memory on the server for shells that may stay for days.
 - Consider bandwidth: a redraw follows a reconnect, often on a poor network, and
-  link gives up on a redraw of more than 128 MB (`HELD` in `src/link.rs`).
+  link gives up on a redraw of more than 128 MB (`HELD` in `src/link.rs`). Up to
+  65 MB of that may be an unfinished escape sequence and 32 MB scrollback.
 - The window may still have the images. Find out whether ghostty keeps them
   through a cover or a seam, so that placements alone would do.
 - Placements by Unicode placeholder are text and come back by themselves, once

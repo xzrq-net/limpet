@@ -37,8 +37,9 @@ use crate::{
 
 /// Input sent but not yet acknowledged. The rest of a large paste waits here.
 const INPUT_IN_FLIGHT: usize = 1 << 20;
-/// The most that link holds for a tab, be it input or a redraw, before giving up on it. Otherwise one bad server could end
-/// the tabs of all hosts by using up memory. A redraw can include an unfinished escape sequence of 65 MB.
+/// The most input, and separately the longest redraw, that link holds for a tab before giving up on it. Otherwise one
+/// bad server could end the tabs of all hosts by using up memory. A redraw can include an unfinished escape sequence of
+/// 65 MB and 32 MB of history.
 const HELD: usize = 128 << 20;
 /// Between attempts to connect to a host, and to a shell on a host that is connected.
 const RETRY: Duration = Duration::from_secs(1);
