@@ -103,9 +103,10 @@ When many handshakes are under way at once, new peers first have to prove that
 they receive at their address. A flood can still keep others from connecting.
 
 A server gets no more power over the laptop than ssh would give it. link serves
-all hosts, so it limits what it holds for each tab. What a server can do is
-imitate a cover or ssh's prompts, because they appear in a window that it draws
-on. The same goes for programs that run there.
+all hosts, so it limits what it holds for each tab, and drops what was queued
+for a stream once it gives that stream up. What a server can do is imitate a
+cover or ssh's prompts, because they appear in a window that it draws on. The
+same goes for programs that run there.
 
 A ticket is as good as the ssh login that got it, but separate from then on:
 removing the ssh key does not end it, and sshd's rules and logs do not cover it.

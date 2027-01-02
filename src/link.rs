@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::rand;
 use quinn::{ClientConfig, Connection, ConnectionError, Endpoint, TransportConfig, TransportErrorCode};
 use tokio::{
+    io::AsyncWrite,
     net::{UnixListener, UnixStream},
     process::Command,
     select,
@@ -399,9 +400,33 @@ struct Tab {
     retry: Instant,
 }
 
+/// Sends frames to a shell for as long as this lives. `wire::writer` would go on trying to send what is queued, and a
+/// server that ends its side of every stream without reading could leave any number of those behind. Nothing queued
+/// here needs to arrive: input stays in `Input` until acknowledged.
+struct Upstream {
+    frames: mpsc::Sender<ToShell>,
+    /// Aborts when dropped.
+    _task: JoinSet<()>,
+}
+
+impl Upstream {
+    fn new(mut to: impl AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (frames, mut queue) = mpsc::channel(4);
+        let mut task = JoinSet::new();
+        task.spawn(async move {
+            while let Some(frame) = queue.recv().await {
+                if wire::send(&mut to, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self { frames, _task: task }
+    }
+}
+
 /// The stream to a tab's shell.
 struct Shell {
-    to: mpsc::Sender<ToShell>,
+    to: Upstream,
     from: mpsc::Receiver<FromShell>,
     /// Input sent. None until the shell has said where to start.
     input: Option<u64>,
@@ -447,7 +472,7 @@ async fn serve(link: Arc<Link>, stream: UnixStream) -> Result<()> {
         tab.host_changed(&link).await?;
         loop {
             tab.attach().await?;
-            let to_shell = tab.shell.as_ref().map(|s| s.to.clone());
+            let to_shell = tab.shell.as_ref().map(|s| s.to.frames.clone());
             let (waiting, bar_at) = (tab.waiting, tab.bar_at);
             select! {
                 // Always read, so that the tab closing is noticed whatever else is stuck.
@@ -626,7 +651,7 @@ impl Tab {
             return Ok(());
         };
         let shell = Shell {
-            to: wire::writer(to),
+            to: Upstream::new(to),
             from: wire::reader(from),
             input: None,
             output: self.output,
@@ -644,7 +669,7 @@ impl Tab {
             size: self.size,
             start: self.start.clone(),
         };
-        shell.to.send(ToShell::Attach(attach)).await?;
+        shell.to.frames.send(ToShell::Attach(attach)).await?;
         self.shell = Some(shell);
         // Too late: shell has been told what the window shows.
         self.bar_at = None;
@@ -743,6 +768,20 @@ mod tests {
         };
         let hosts = [host("a", Some("1")), host("alias", Some("1")), host("b", Some("2")), host("new", None)].into();
         assert_eq!(elsewhere(&hosts, "1"), HashSet::from(["b".into()]));
+    }
+
+    #[tokio::test]
+    async fn gives_up_sending_to_a_shell_that_is_gone() {
+        let (to, mut unread) = tokio::io::duplex(8);
+        let upstream = Upstream::new(to);
+        let frames = upstream.frames.clone();
+        frames.send(ToShell::Input(vec![0; CHUNK])).await.unwrap();
+        tokio::task::yield_now().await;
+        drop(upstream);
+        timeout(Duration::from_secs(5), frames.closed()).await.expect("still sending");
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut unread, &mut rest).await.unwrap();
+        assert!(rest.len() <= 8);
     }
 
     /// Connects to a gate with this key that speaks this protocol, having pinned the key of `pinned`.
